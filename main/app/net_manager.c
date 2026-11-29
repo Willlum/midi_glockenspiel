@@ -4,6 +4,7 @@
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "mdns.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -13,6 +14,7 @@
 #include "nvs.h"
 
 #include "net_manager.h"
+#include "setup_dns.h"
 
 #define WIFI_NVS_NAMESPACE "glock_wifi"
 #define WIFI_NVS_SSID_KEY "ssid"
@@ -22,17 +24,46 @@
 static const char *TAG = "net_manager";
 
 static esp_netif_t *s_sta_netif;
+static esp_netif_t *s_ap_netif;
 static SemaphoreHandle_t s_status_mutex;
 static TimerHandle_t s_ap_shutdown_timer;
 static bool s_started;
 static bool s_has_credentials;
 static bool s_setup_ap_enabled;
 static bool s_connection_deferred;
+static bool s_mdns_started;
 static net_manager_status_t s_status = {
     .state = NET_MANAGER_STATE_SETUP,
 };
 
 static bool has_saved_credentials(void);
+
+static esp_err_t start_mdns(void)
+{
+    if (s_mdns_started) {
+        return ESP_OK;
+    }
+
+    esp_err_t err = mdns_init();
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = mdns_hostname_set("glock");
+    if (err == ESP_OK) {
+        err = mdns_instance_name_set("Glockenspiel");
+    }
+    if (err == ESP_OK) {
+        err = mdns_service_add("Glockenspiel", "_http", "_tcp", 80, NULL, 0);
+    }
+    if (err != ESP_OK) {
+        mdns_free();
+        return err;
+    }
+
+    s_mdns_started = true;
+    ESP_LOGI(TAG, "mDNS ready at glock.local with HTTP service on port 80");
+    return ESP_OK;
+}
 
 static bool credentials_are_valid(const char *ssid, const char *password)
 {
@@ -165,6 +196,27 @@ static esp_err_t configure_setup_ap(void)
     return esp_wifi_set_config(WIFI_IF_AP, &config);
 }
 
+static esp_err_t configure_setup_dns(esp_netif_t *ap_netif)
+{
+    esp_netif_ip_info_t ip_info;
+    ESP_RETURN_ON_ERROR(esp_netif_get_ip_info(ap_netif, &ip_info),
+                        TAG, "Could not read setup AP address");
+
+    esp_netif_dns_info_t dns_info = {
+        .ip = {
+            .type = ESP_IPADDR_TYPE_V4,
+            .u_addr.ip4 = ip_info.ip,
+        },
+    };
+    ESP_RETURN_ON_ERROR(esp_netif_set_dns_info(ap_netif, ESP_NETIF_DNS_MAIN, &dns_info),
+                        TAG, "Could not set setup AP DNS address");
+
+    uint8_t offer_dns = 1;
+    return esp_netif_dhcps_option(ap_netif, ESP_NETIF_OP_SET,
+                                  ESP_NETIF_DOMAIN_NAME_SERVER,
+                                  &offer_dns, sizeof(offer_dns));
+}
+
 static bool has_saved_credentials(void)
 {
     xSemaphoreTake(s_status_mutex, portMAX_DELAY);
@@ -201,6 +253,19 @@ static void delayed_connect_task(void *arg)
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_START) {
+        esp_err_t err = setup_dns_start(s_ap_netif);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Could not start captive DNS responder: %s", esp_err_to_name(err));
+        }
+        return;
+    }
+
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STOP) {
+        setup_dns_stop();
+        return;
+    }
+
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         if (has_saved_credentials() && !connection_is_deferred()) {
             set_state(NET_MANAGER_STATE_CONNECTING);
@@ -256,6 +321,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             xTimerChangePeriod(s_ap_shutdown_timer, pdMS_TO_TICKS(30000), 0) != pdPASS) {
             ESP_LOGE(TAG, "Could not schedule setup access point shutdown");
         }
+        esp_err_t mdns_err = start_mdns();
+        if (mdns_err != ESP_OK) {
+            ESP_LOGE(TAG, "Could not start mDNS discovery: %s", esp_err_to_name(mdns_err));
+        }
         ESP_LOGI(TAG, "Connected to the configured Wi-Fi network");
     }
 }
@@ -299,10 +368,12 @@ esp_err_t net_manager_start(void)
     ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG, "Default event loop init failed");
 
     if (s_setup_ap_enabled) {
-        esp_netif_t *ap_netif = esp_netif_create_default_wifi_ap();
-        if (ap_netif == NULL) {
+        s_ap_netif = esp_netif_create_default_wifi_ap();
+        if (s_ap_netif == NULL) {
             return ESP_ERR_NO_MEM;
         }
+        ESP_RETURN_ON_ERROR(configure_setup_dns(s_ap_netif),
+                            TAG, "Could not configure setup AP DNS");
     }
     s_sta_netif = esp_netif_create_default_wifi_sta();
     if (s_sta_netif == NULL) {

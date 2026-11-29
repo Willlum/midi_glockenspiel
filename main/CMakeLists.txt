@@ -6,6 +6,7 @@ set(srcs
     "app/midi_parser.c"
     "app/midi_playback.c"
     "app/net_manager.c"
+    "app/setup_dns.c"
     "app/http_server.c"
 )
 
@@ -20,4 +21,5 @@ idf_component_register(SRCS "${srcs}"
                        INCLUDE_DIRS "${include_dirs}"
                        REQUIRES "${requires}"
                        PRIV_REQUIRES esp_http_server esp_wifi esp_netif nvs_flash esp_event json
+                                      mdns lwip
 )

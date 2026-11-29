@@ -72,6 +72,15 @@ static esp_err_t root_get_handler(httpd_req_t *req)
     return httpd_resp_send(req, setup_page, HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t not_found_handler(httpd_req_t *req, httpd_err_code_t error)
+{
+    (void)error;
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "/");
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, "Redirecting to setup page");
+}
+
 static esp_err_t scan_get_handler(httpd_req_t *req)
 {
     net_manager_scan_result_t results[NET_MANAGER_SCAN_MAX];
@@ -284,6 +293,13 @@ esp_err_t http_server_start(void)
             s_server = NULL;
             return err;
         }
+    }
+    err = httpd_register_err_handler(s_server, HTTPD_404_NOT_FOUND, not_found_handler);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "HTTP not-found handler registration failed: %s", esp_err_to_name(err));
+        httpd_stop(s_server);
+        s_server = NULL;
+        return err;
     }
     return ESP_OK;
 }

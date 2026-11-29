@@ -49,7 +49,7 @@ While the setup hotspot is up, the ESP32 runs in AP+STA mode and keeps retrying 
 Setup takes about two minutes and needs only a phone or laptop with a browser.
 
 1. **Power on.** With no saved network, LED D1 blinks fast and the hotspot `Glock-Setup` appears.
-2. **Join `Glock-Setup`.** Its password is printed on a label on the enclosure. Phones usually open the setup page by themselves; otherwise open `http://192.168.4.1`.
+2. **Join `Glock-Setup`.** Its password is printed on a label on the enclosure. Captive-portal detection may open the setup page automatically; otherwise open `http://192.168.4.1`.
 3. **Pick the home network** from the scanned list and type its password.
    1. Choose the 2.4 GHz network; the ESP32 has no 5 GHz radio.
    2. WPA3-only and enterprise (username + password) networks are not supported.
@@ -65,7 +65,7 @@ Setup takes about two minutes and needs only a phone or laptop with a browser.
 
 The setup hotspot password is per-device and must match the enclosure label. Firmware configuration exposes it as `GLOCK_SETUP_AP_PASSWORD` in menuconfig; configure it locally before first flash and do not commit the configured value in `sdkconfig`.
 
-The initial network implementation provides the WPA2 setup hotspot, Wi-Fi scan/save/retry flow, and setup HTTP page at `http://192.168.4.1`; after a successful connection the page keeps the hotspot available for 30 seconds to show the DHCP address. Captive DNS and mDNS are not yet implemented. The current project partition configuration also does not enable NVS encryption, so encrypted credential storage remains a required follow-up before production use.
+The current network implementation provides the WPA2 setup hotspot, Wi-Fi scan/save/retry flow, and setup HTTP page. While the hotspot is active, its DNS responder directs A-record lookups to `192.168.4.1`, and unknown HTTP paths redirect to the setup page; portal auto-launch behavior depends on the client OS. After a successful connection, the page keeps the hotspot available for 30 seconds to show the DHCP address. On the home network, mDNS advertises `glock.local` and the HTTP service on port 80. The current project partition configuration does not enable NVS encryption, so encrypted credential storage remains a required follow-up before production use.
 
 ## Layered architecture
 
@@ -82,7 +82,7 @@ Five new components: the four in the web layer plus the status component. Each i
 | Component | Responsibility | Built on | Starts from |
 | --- | --- | --- | --- |
 | `net_manager` | Network state machine; saved Wi-Fi in NVS; AP+STA switching; scan list; mDNS hostname `glock` and `_http._tcp` service; BOOT-button reset | `esp_wifi`, `esp_netif`, `nvs_flash`, `mdns` | `wifi_softap.c` |
-| `setup_portal` | DNS server that answers every name with 192.168.4.1 while the hotspot is up; redirects phone connectivity checks to the setup page | `lwip` UDP socket | New |
+| `setup_portal` | DNS responder bound to the setup AP address; answers A queries only while the hotspot is up, and the AP DHCP server advertises it as DNS | `lwip` UDP socket | New |
 | `http_server` | Serves the player page; JSON API; streamed song upload to SD; setup page and Wi-Fi save endpoint | `esp_http_server` | `http_file_server.c` |
 | `ws_hub` | Tracks open WebSocket clients; sends a full snapshot on connect, then changes as they happen | `esp_http_server` WebSocket support | New |
 | `status` | One place holding current state (network, now playing, position, queue, faults); other modules post changes to it | FreeRTOS queue | New |
@@ -157,7 +157,7 @@ Core 0 runs everything network; core 1 runs everything that touches hardware. A 
 | Wi-Fi, lwIP, event loop, `esp_timer` (IDF) | 0 | IDF default | Radio, TCP/IP, system events |
 | `net_manager` | 0 | 8 | Network state machine, mDNS, BOOT-button reset |
 | `httpd` | 0 | 5 | Page, API, upload receive, WebSocket push; 8 KB stack |
-| `setup_dns` | 0 | 4 | Setup hotspot DNS; exists only while the hotspot is up |
+| `setup_dns` | 0 | 4 | Setup hotspot DNS; responds only while the hotspot is up |
 | `actuator` | 1 | 22 | DRV8912 SPI bus, strike and release timing, nFAULT interrupt |
 | `sequencer` | 1 | 20 | MIDI parser, event router, `glock_note_map.h` |
 | `player` | 1 | 10 | Transport state, play queue, posts status |
