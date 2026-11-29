@@ -65,7 +65,7 @@ Setup takes about two minutes and needs only a phone or laptop with a browser.
 
 The setup hotspot password is per-device and must match the enclosure label. Firmware configuration exposes it as `GLOCK_SETUP_AP_PASSWORD` in menuconfig; configure it locally before first flash and do not commit the configured value in `sdkconfig`.
 
-The current network implementation provides the WPA2 setup hotspot, Wi-Fi scan/save/retry flow, and setup HTTP page. While the hotspot is active, its DNS responder directs A-record lookups to `192.168.4.1`, and unknown HTTP paths redirect to the setup page; portal auto-launch behavior depends on the client OS. After a successful connection, the page keeps the hotspot available for 30 seconds to show the DHCP address. On the home network, mDNS advertises `glock.local` and the HTTP service on port 80. The current project partition configuration does not enable NVS encryption, so encrypted credential storage remains a required follow-up before production use.
+The current web implementation provides the WPA2 setup hotspot, Wi-Fi scan/save/retry flow, network and hardware status, an SD-card MIDI file list, and basic playback controls. While the hotspot is active, its DNS responder directs A-record lookups to `192.168.4.1`, and unknown HTTP paths redirect to the setup page; portal auto-launch behavior depends on the client OS. After a successful connection, the page keeps the hotspot available for 30 seconds to show the DHCP address. On the home network, mDNS advertises `glock.local` and the HTTP service on port 80. The current project partition configuration does not enable NVS encryption.
 
 ## Layered architecture
 
@@ -96,19 +96,19 @@ The page uses plain HTTP for commands and one WebSocket for everything that chan
 | Method | Path | Body or query | Does |
 | --- | --- | --- | --- |
 | GET | `/` | — | Player page (gzipped HTML, CSS, JS) |
-| GET | `/api/songs` | — | Song list: name, size, duration |
+| GET | `/api/songs` | — | MIDI file list: name and size |
 | GET | `/api/songs/{name}` | — | Song info: 16-channel table with instrument names, note ranges, suggested octave shift, default channel selection |
 | PUT | `/api/songs/{name}` | raw `.mid` bytes | Upload; streamed to SD in 4 KB chunks, scanned, then listed |
 | DELETE | `/api/songs/{name}` | — | Delete a song and its scan cache |
-| POST | `/api/play` | `{"song", "channels": [1, 4], "shift": {"1": 12}}` | Play now; channels and shift optional |
-| POST | `/api/pause`, `/api/resume`, `/api/stop`, `/api/next`, `/api/prev` | — | Transport |
+| POST | `/api/play` | `{"file": "song.mid"}` | Play the selected MIDI file |
+| POST | `/api/pause`, `/api/resume`, `/api/stop`, `/api/next` | — | Pause/resume playback, stop, or skip to the next alphabetically listed file |
 | POST | `/api/seek` | `{"ms": 42000}` | Jump within the song |
 | GET / POST / DELETE | `/api/queue` | `{"song", "channels", "shift"}` to add; `?index=` to remove | Read, add to, remove from the queue |
 | POST | `/api/test/{note}` | — | Strike one bar (calibration) |
 | GET | `/api/wifi/scan` | — | Networks in range (setup page) |
 | POST | `/api/wifi` | `{"ssid", "password"}` | Save and join; reply carries the new IP |
 | DELETE | `/api/wifi` | — | Forget the network, start the setup hotspot |
-| GET | `/api/status` | — | Same snapshot the WebSocket sends, for scripts |
+| GET | `/api/status` | — | Network, hardware, SD-card, and playback status |
 
 **WebSocket `/ws`.** On connect the ESP32 sends one `snapshot` message; after that it sends only what changed. The page never polls.
 
@@ -132,8 +132,8 @@ One page, built into the firmware and served from flash. It works offline on the
 
 | Screen | What it shows | Actions |
 | --- | --- | --- |
-| Now playing | Song, progress bar, playing channels, state | Play, pause, stop, next, previous, seek by dragging |
-| Library | Songs on the SD card with duration | Play now, add to queue, delete, upload (drag a `.mid` onto the page) |
+| Now playing | Current song and playback state | Play, pause, resume, stop, and skip to the next file |
+| Library | MIDI files found on the SD card | Play a listed file |
 | Song detail | The 16-channel table: instrument name, track name, note count, range, suggested shift; channel 10 marked as drums | Tick channels, change the octave shift per channel, then play or queue |
 | Queue | Upcoming songs with their channel choice | Reorder, remove, clear, repeat |
 | Settings | Wi-Fi network, signal, IP, firmware version, fault list | Test a bar, forget Wi-Fi |

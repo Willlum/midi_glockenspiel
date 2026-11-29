@@ -5,11 +5,11 @@
 #include "esp_log.h"
 #include "drv8912.h"
 #include "midi_io.h"
-#include "midi_playback.h"
 #include "nvs_flash.h"
-#include "solenoid.h"
 #include "http_server.h"
 #include "net_manager.h"
+#include "device_status.h"
+#include "playback_controller.h"
 
 static const char *TAG = "drv8912";
 
@@ -23,7 +23,6 @@ static const char *TAG = "drv8912";
 #define LED_IO_0   32   // D2 (LED1)
 #define LED_IO_1   33   // D1 (LED2)
 #define N_DRV      3
-#define MIDI_FILE_PATH MOUNT_POINT "/1.MID"
 
 static void blink_task(void *arg)
 {
@@ -45,17 +44,6 @@ static void blink_task(void *arg)
     }
 }
 
-static void midi_playback_task(void *arg)
-{
-    drv8912_handle_t drv = (drv8912_handle_t)arg;
-    esp_err_t err = midi_playback(MIDI_FILE_PATH, drv, -1, -1);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Playback failed: %s", esp_err_to_name(err));
-    }
-
-    vTaskDelete(NULL);
-}
-
 void app_main(void)
 {
     const drv8912_config_t config = {
@@ -71,6 +59,7 @@ void app_main(void)
     };
     drv8912_handle_t drv;
     ESP_ERROR_CHECK(nvs_flash_init());
+    device_status_set_driver(false, false, false, 0, NULL, NULL);
     esp_err_t network_err = net_manager_start();
     if (network_err == ESP_OK) {
         esp_err_t http_err = http_server_start();
@@ -81,12 +70,15 @@ void app_main(void)
         ESP_LOGE(TAG, "Network setup unavailable: %s", esp_err_to_name(network_err));
     }
     ESP_ERROR_CHECK(drv8912_init(&config, &drv));
+    device_status_set_driver(true, false, false, 0, NULL, NULL);
 
     mount_sd();
     list_sd_contents(MOUNT_POINT);
+    device_status_set_sd_mounted(midi_io_is_mounted());
     
     int fault_level;
     ESP_ERROR_CHECK(drv8912_get_fault_pin(drv, &fault_level));
+    device_status_set_fault_pin(true, fault_level);
     ESP_LOGI(TAG, "nFAULT = %d (1 = not asserted)", fault_level);
 
     uint8_t addr[N_DRV]   = { DRV8912_REG_IC_STAT, DRV8912_REG_IC_STAT, DRV8912_REG_IC_STAT };
@@ -123,19 +115,15 @@ void app_main(void)
         ESP_LOGI(TAG, "DRV fault latches cleared");
     }
 
+    device_status_set_driver(true, read_err == ESP_OK, chain_verified,
+                             N_DRV, status, report);
+    esp_err_t playback_err = playback_controller_init(drv, chain_verified);
+    if (playback_err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not initialize web playback controls: %s",
+                 esp_err_to_name(playback_err));
+    }
+
     BaseType_t blink_task_created = xTaskCreate(blink_task, "blink", 2048, NULL, 5, NULL);
     ESP_ERROR_CHECK(blink_task_created == pdPASS ? ESP_OK : ESP_FAIL);
-
-    // if (chain_verified) {
-    //     ESP_ERROR_CHECK(solenoid_init_drv(drv));
-    //     // Example: change the volume and persist it for future boots.
-    //     ESP_ERROR_CHECK(solenoid_set_volume_percent(45));
-
-    //     BaseType_t playback_task_created = xTaskCreate(midi_playback_task, "midi_playback",
-    //                                                    8192, drv, 5, NULL);
-    //     ESP_ERROR_CHECK(playback_task_created == pdPASS ? ESP_OK : ESP_FAIL);
-    // } else {
-    //     ESP_LOGE(TAG, "Skipping MIDI playback because the daisy chain did not verify");
-    // }
 
 }

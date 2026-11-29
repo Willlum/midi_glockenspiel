@@ -7,7 +7,9 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "esp_midi_define.h"
@@ -18,6 +20,12 @@ static const char *TAG = "MIDI_PLAYBACK";
 
 static uint32_t current_tempo_us;
 static uint16_t time_division;
+static SemaphoreHandle_t s_control_changed;
+static portMUX_TYPE s_control_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t s_control_flags;
+
+#define MIDI_CONTROL_PAUSED BIT0
+#define MIDI_CONTROL_STOP BIT1
 
 typedef struct {
     const uint8_t *ptr;
@@ -70,21 +78,127 @@ static bool read_vlq(const uint8_t **ptr, const uint8_t *end, uint32_t *value)
     return false;
 }
 
-static void wait_ticks(uint32_t ticks)
+esp_err_t midi_parser_control_init(void)
+{
+    if (s_control_changed != NULL) {
+        return ESP_OK;
+    }
+    s_control_changed = xSemaphoreCreateBinary();
+    return s_control_changed == NULL ? ESP_ERR_NO_MEM : ESP_OK;
+}
+
+void midi_parser_control_reset(void)
+{
+    if (s_control_changed != NULL) {
+        portENTER_CRITICAL(&s_control_lock);
+        s_control_flags = 0;
+        portEXIT_CRITICAL(&s_control_lock);
+        while (xSemaphoreTake(s_control_changed, 0) == pdTRUE) {
+        }
+    }
+}
+
+esp_err_t midi_parser_pause(void)
+{
+    if (s_control_changed == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    portENTER_CRITICAL(&s_control_lock);
+    s_control_flags |= MIDI_CONTROL_PAUSED;
+    portEXIT_CRITICAL(&s_control_lock);
+    xSemaphoreGive(s_control_changed);
+    return ESP_OK;
+}
+
+esp_err_t midi_parser_resume(void)
+{
+    if (s_control_changed == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    portENTER_CRITICAL(&s_control_lock);
+    s_control_flags &= (uint8_t)~MIDI_CONTROL_PAUSED;
+    portEXIT_CRITICAL(&s_control_lock);
+    xSemaphoreGive(s_control_changed);
+    return ESP_OK;
+}
+
+esp_err_t midi_parser_stop(void)
+{
+    if (s_control_changed == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    portENTER_CRITICAL(&s_control_lock);
+    s_control_flags = (uint8_t)((s_control_flags | MIDI_CONTROL_STOP) &
+                                (uint8_t)~MIDI_CONTROL_PAUSED);
+    portEXIT_CRITICAL(&s_control_lock);
+    xSemaphoreGive(s_control_changed);
+    return ESP_OK;
+}
+
+static uint8_t get_control_flags(void)
+{
+    portENTER_CRITICAL(&s_control_lock);
+    uint8_t flags = s_control_flags;
+    portEXIT_CRITICAL(&s_control_lock);
+    return flags;
+}
+
+static bool wait_until_running(void)
+{
+    if (s_control_changed == NULL) {
+        return true;
+    }
+
+    while (true) {
+        uint8_t flags = get_control_flags();
+        if ((flags & MIDI_CONTROL_STOP) != 0) {
+            return false;
+        }
+        if ((flags & MIDI_CONTROL_PAUSED) == 0) {
+            return true;
+        }
+
+        solenoid_stop();
+        xSemaphoreTake(s_control_changed, portMAX_DELAY);
+    }
+}
+
+static bool wait_ticks(uint32_t ticks)
 {
     uint64_t remaining_us = ((uint64_t)ticks * current_tempo_us) / time_division;
     while (remaining_us > 20000) {
-        uint64_t delay_ms = remaining_us / 1000;
-        if (delay_ms > 1000) {
-            delay_ms = 1000;
+        if (!wait_until_running()) {
+            return false;
         }
-        vTaskDelay(pdMS_TO_TICKS(delay_ms));
-        remaining_us -= delay_ms * 1000;
+
+        if (s_control_changed == NULL) {
+            uint64_t delay_ms = remaining_us / 1000;
+            if (delay_ms > 1000) {
+                delay_ms = 1000;
+            }
+            vTaskDelay(pdMS_TO_TICKS(delay_ms));
+            remaining_us -= delay_ms * 1000;
+            continue;
+        }
+
+        int64_t start_us = esp_timer_get_time();
+        xSemaphoreTake(s_control_changed, pdMS_TO_TICKS(20));
+        int64_t elapsed_us = esp_timer_get_time() - start_us;
+        if ((get_control_flags() & MIDI_CONTROL_STOP) != 0) {
+            return false;
+        }
+        remaining_us = (uint64_t)elapsed_us >= remaining_us
+                           ? 0
+                           : remaining_us - (uint64_t)elapsed_us;
     }
 
     if (remaining_us > 0) {
-        esp_rom_delay_us(remaining_us);
+        if (!wait_until_running()) {
+            return false;
+        }
+        esp_rom_delay_us((uint32_t)remaining_us);
     }
+    return wait_until_running();
 }
 
 static esp_err_t parse_track_event(track_state_t *track,
@@ -303,6 +417,11 @@ esp_err_t play_midi_buffer(const uint8_t *midi_buffer,
     uint32_t current_ticks = 0;
     esp_err_t result = ESP_OK;
     while (true) {
+        if (!wait_until_running()) {
+            result = ESP_ERR_INVALID_STATE;
+            break;
+        }
+
         int selected_track = -1;
         uint32_t next_ticks = UINT32_MAX;
         for (uint16_t i = 0; i < track_count; i++) {
@@ -319,7 +438,10 @@ esp_err_t play_midi_buffer(const uint8_t *midi_buffer,
             break;
         }
 
-        wait_ticks(next_ticks - current_ticks);
+        if (!wait_ticks(next_ticks - current_ticks)) {
+            result = ESP_ERR_INVALID_STATE;
+            break;
+        }
         current_ticks = next_ticks;
 
         track_state_t *track = &tracks[selected_track];

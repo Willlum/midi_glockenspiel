@@ -6,6 +6,8 @@ set(srcs
     "app/midi_parser.c"
     "app/midi_playback.c"
     "app/net_manager.c"
+    "app/device_status.c"
+    "app/playback_controller.c"
     "app/setup_dns.c"
     "app/http_server.c"
 )

@@ -5,43 +5,93 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 
+#include "device_status.h"
+#include "midi_io.h"
 #include "net_manager.h"
+#include "playback_controller.h"
 
 #define HTTP_MAX_WIFI_REQUEST 256
+#define HTTP_MAX_CONTROL_REQUEST 320
 
 static const char *TAG = "setup_http";
 static httpd_handle_t s_server;
 
 static const char setup_page[] =
     "<!doctype html><html lang=\"en\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-    "<meta charset=\"utf-8\"><title>Glockenspiel Wi-Fi setup</title>"
-    "<style>body{font:16px system-ui;max-width:34rem;margin:3rem auto;padding:0 1rem}"
+    "<meta charset=\"utf-8\"><title>Glockenspiel control</title>"
+    "<style>body{font:16px system-ui;max-width:42rem;margin:2rem auto;padding:0 1rem;background:#f7f7f7;color:#222}"
+    "section{background:white;border:1px solid #ddd;border-radius:.5rem;padding:1rem;margin:1rem 0}"
     "label,input,select,button{display:block;width:100%;margin:.6rem 0;padding:.65rem;box-sizing:border-box}"
-    "button{cursor:pointer}#message{min-height:1.5em}</style>"
-    "<h1>Glockenspiel Wi-Fi setup</h1><p>Choose your 2.4 GHz home network.</p>"
+    "button{cursor:pointer}ul{padding-left:1.2rem}li{margin:.5rem 0}#message{min-height:1.5em}</style>"
+    "<h1>Glockenspiel control</h1>"
+    "<section><h2>Network</h2><p id=\"network\">Loading...</p></section>"
+    "<section><h2>Hardware</h2><p id=\"hardware\">Loading...</p><ul id=\"drivers\"></ul></section>"
+    "<section><h2>SD card library</h2><button id=\"refresh-songs\" type=\"button\">Refresh files</button>"
+    "<ul id=\"songs\"></ul></section>"
+    "<section><h2>Playback</h2><p id=\"playback\">Not ready</p>"
+    "<button id=\"pause\" type=\"button\">Pause</button><button id=\"resume\" type=\"button\">Resume</button>"
+    "<button id=\"next\" type=\"button\">Skip to next file</button>"
+    "<button id=\"stop\" type=\"button\">Stop</button></section>"
+    "<section><h2>Wi-Fi setup</h2><p>Choose your 2.4 GHz home network.</p>"
     "<label for=\"ssid\">Network</label><select id=\"ssid\"></select>"
-    "<button type=\"button\" onclick=\"scan()\">Refresh networks</button>"
+    "<button id=\"scan\" type=\"button\">Refresh networks</button>"
     "<label for=\"password\">Wi-Fi password</label><input id=\"password\" type=\"password\" "
     "autocomplete=\"current-password\" required>"
-    "<button onclick=\"save()\">Save and connect</button><p id=\"message\" role=\"status\"></p>"
+    "<button id=\"save\" type=\"button\">Save and connect</button></section>"
+    "<p id=\"message\" role=\"status\"></p>"
     "<script>"
     "const ssid=document.querySelector('#ssid'),msg=document.querySelector('#message');"
-    "async function scan(){msg.textContent='Scanning…';try{const r=await fetch('/api/wifi/scan');"
+    "async function scan(){msg.textContent='Scanning...';try{const r=await fetch('/api/wifi/scan');"
     "if(!r.ok)throw Error('Network scan failed');const a=await r.json();ssid.replaceChildren();"
     "for(const n of a.networks){const o=document.createElement('option');o.value=n.ssid;"
     "o.textContent=n.ssid+' ('+n.rssi+' dBm)';ssid.append(o)}msg.textContent=a.networks.length?'':'No networks found';"
     "}catch(e){msg.textContent=e.message}}"
-    "async function save(){msg.textContent='Connecting…';try{const r=await fetch('/api/wifi',{method:'POST',"
+    "async function save(){msg.textContent='Connecting...';try{const r=await fetch('/api/wifi',{method:'POST',"
     "headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:ssid.value,"
     "password:document.querySelector('#password').value})});const d=await r.json();"
     "if(!r.ok)throw Error(d.error||'Could not save Wi-Fi settings');"
     "msg.textContent='Settings saved. Rejoin your home Wi-Fi after the instrument connects.';"
     "}catch(e){msg.textContent=e.message}}scan();"
-    "async function checkStatus(){try{const r=await fetch('/api/status');const s=await r.json();"
+    "function addButton(label,onClick){const b=document.createElement('button');b.type='button';"
+    "b.textContent=label;b.onclick=onClick;return b}"
+    "async function command(path,body){try{const options={method:'POST'};"
+    "if(body){options.headers={'Content-Type':'application/json'};options.body=JSON.stringify(body)}"
+    "const r=await fetch(path,options),d=await r.json();if(!r.ok)throw Error(d.error||'Command failed');"
+    "msg.textContent=d.message||'Command accepted';await refreshStatus()}catch(e){msg.textContent=e.message}}"
+    "async function play(name){await command('/api/play',{file:name})}"
+    "async function loadSongs(){try{const r=await fetch('/api/songs'),d=await r.json();"
+    "if(!r.ok)throw Error(d.error||'Could not load SD card files');const list=document.querySelector('#songs');"
+    "list.replaceChildren();for(const song of d.songs){const li=document.createElement('li');"
+    "li.append(document.createTextNode(song.name+' ('+song.size+' bytes) '));"
+    "li.append(addButton('Play',()=>play(song.name)));list.append(li)}"
+    "if(!d.songs.length){const li=document.createElement('li');li.textContent='No MIDI files found';list.append(li)}"
+    "}catch(e){msg.textContent=e.message}}"
+    "async function refreshStatus(){try{const r=await fetch('/api/status'),s=await r.json();"
+    "if(!r.ok)throw Error(s.error||'Status unavailable');"
+    "document.querySelector('#network').textContent=s.state==='connected'?"
+    "'Connected to '+s.ssid+' at '+s.ip+' ('+s.rssi+' dBm)':s.state;"
+    "const h=s.hardware;document.querySelector('#hardware').textContent='DRV chain: '+h.driverChain+"
+    "'; nFAULT: '+(h.faultPin===null?'unknown':h.faultPin===1?'clear':'asserted')+'; SD card: '+h.sdCard;"
+    "const drivers=document.querySelector('#drivers');drivers.replaceChildren();"
+    "for(const d of h.drivers){const li=document.createElement('li');"
+    "li.textContent='Driver '+(d.index+1)+': '+(d.present?'present':'not responding')+"
+    "' (status 0x'+d.status.toString(16).padStart(2,'0')+', report 0x'+"
+    "d.report.toString(16).padStart(2,'0')+')';drivers.append(li)}"
+    "const p=s.playback;document.querySelector('#playback').textContent=p.state+"
+    "(p.file?' - '+p.file:'')+(p.error?': '+p.error:'');"
+    "document.querySelector('#pause').disabled=p.state!=='playing';"
+    "document.querySelector('#resume').disabled=p.state!=='paused';"
+    "document.querySelector('#next').disabled=!p.ready||h.sdCard!=='mounted';"
+    "document.querySelector('#stop').disabled=p.state!=='playing'&&p.state!=='paused'&&p.state!=='stopping';"
     "if(s.state==='failed')msg.textContent='Could not join that network. Check the Wi-Fi password and try again.';"
-    "else if(s.state==='connected')msg.textContent='Connected to '+s.ssid+' at '+s.ip+'. "
-    "Open this address after joining your home Wi-Fi.';"
-    "}catch(e){}}setInterval(checkStatus,1500);checkStatus();"
+    "}catch(e){document.querySelector('#network').textContent='Status unavailable: '+e.message}}"
+    "document.querySelector('#scan').onclick=scan;document.querySelector('#save').onclick=save;"
+    "document.querySelector('#refresh-songs').onclick=loadSongs;"
+    "document.querySelector('#pause').onclick=()=>command('/api/pause');"
+    "document.querySelector('#resume').onclick=()=>command('/api/resume');"
+    "document.querySelector('#next').onclick=()=>command('/api/next');"
+    "document.querySelector('#stop').onclick=()=>command('/api/stop');"
+    "loadSongs();refreshStatus();setInterval(refreshStatus,2000);"
     "</script></html>";
 
 static esp_err_t send_json_error(httpd_req_t *req, const char *status, const char *message)
@@ -216,6 +266,72 @@ static esp_err_t status_get_handler(httpd_req_t *req)
         cJSON_Delete(root);
         return ESP_ERR_NO_MEM;
     }
+
+    device_status_snapshot_t device;
+    device_status_get(&device);
+    cJSON *hardware = cJSON_AddObjectToObject(root, "hardware");
+    const char *driver_chain = !device.driver_initialized ? "initializing" :
+                               !device.driver_status_valid ? "unknown" :
+                               device.driver_chain_verified ? "verified" : "fault";
+    if (hardware == NULL ||
+        cJSON_AddStringToObject(hardware, "driverChain", driver_chain) == NULL ||
+        cJSON_AddStringToObject(hardware, "sdCard",
+                                device.sd_mounted ? "mounted" : "unavailable") == NULL ||
+        cJSON_AddBoolToObject(hardware, "sdMounted", device.sd_mounted) == NULL) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+    if (device.fault_pin_valid) {
+        if (cJSON_AddNumberToObject(hardware, "faultPin", device.fault_pin_level) == NULL) {
+            cJSON_Delete(root);
+            return ESP_ERR_NO_MEM;
+        }
+    } else if (cJSON_AddNullToObject(hardware, "faultPin") == NULL) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+
+    cJSON *drivers = cJSON_AddArrayToObject(hardware, "drivers");
+    if (drivers == NULL) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+    for (uint8_t i = 0; i < device.driver_count; i++) {
+        cJSON *driver = cJSON_CreateObject();
+        if (driver == NULL ||
+            cJSON_AddNumberToObject(driver, "index", i) == NULL ||
+            cJSON_AddNumberToObject(driver, "status", device.driver_status[i]) == NULL ||
+            cJSON_AddNumberToObject(driver, "report", device.driver_report[i]) == NULL ||
+            cJSON_AddBoolToObject(driver, "present",
+                                  (device.driver_status[i] & 0xC0) == 0xC0) == NULL ||
+            !cJSON_AddItemToArray(drivers, driver)) {
+            cJSON_Delete(driver);
+            cJSON_Delete(root);
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    playback_status_t playback;
+    playback_controller_get_status(&playback);
+    const char *playback_state = playback.state == PLAYBACK_STATE_IDLE ? "idle" :
+                                 playback.state == PLAYBACK_STATE_STARTING ? "starting" :
+                                 playback.state == PLAYBACK_STATE_PLAYING ? "playing" :
+                                 playback.state == PLAYBACK_STATE_PAUSED ? "paused" :
+                                 playback.state == PLAYBACK_STATE_STOPPING ? "stopping" :
+                                 playback.state == PLAYBACK_STATE_STOPPED ? "stopped" :
+                                 playback.state == PLAYBACK_STATE_ERROR ? "error" : "unavailable";
+    cJSON *playback_json = cJSON_AddObjectToObject(root, "playback");
+    if (playback_json == NULL ||
+        cJSON_AddStringToObject(playback_json, "state", playback_state) == NULL ||
+        cJSON_AddStringToObject(playback_json, "file", playback.file) == NULL ||
+        cJSON_AddStringToObject(playback_json, "error",
+                                playback.last_error == ESP_OK ? "" :
+                                esp_err_to_name(playback.last_error)) == NULL ||
+        cJSON_AddBoolToObject(playback_json, "ready", playback.ready) == NULL) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (body == NULL) {
@@ -225,6 +341,128 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     err = httpd_resp_sendstr(req, body);
     free(body);
     return err;
+}
+
+static esp_err_t songs_get_handler(httpd_req_t *req)
+{
+    midi_io_file_t *files = NULL;
+    size_t count = 0;
+    esp_err_t err = midi_io_list_midi_files(&files, &count);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not list SD card MIDI files: %s", esp_err_to_name(err));
+        return send_json_error(req,
+                               err == ESP_ERR_INVALID_STATE ? "503 Service Unavailable" :
+                               "500 Internal Server Error",
+                               err == ESP_ERR_INVALID_STATE ? "SD card is not mounted" :
+                               "Could not list SD card files");
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *songs = root == NULL ? NULL : cJSON_AddArrayToObject(root, "songs");
+    if (songs == NULL) {
+        cJSON_Delete(root);
+        free(files);
+        return ESP_ERR_NO_MEM;
+    }
+    for (size_t i = 0; i < count; i++) {
+        cJSON *song = cJSON_CreateObject();
+        if (song == NULL ||
+            cJSON_AddStringToObject(song, "name", files[i].name) == NULL ||
+            cJSON_AddNumberToObject(song, "size", (double)files[i].size) == NULL ||
+            !cJSON_AddItemToArray(songs, song)) {
+            cJSON_Delete(song);
+            cJSON_Delete(root);
+            free(files);
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    free(files);
+
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (body == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    httpd_resp_set_type(req, "application/json");
+    err = httpd_resp_sendstr(req, body);
+    free(body);
+    return err;
+}
+
+static esp_err_t send_playback_result(httpd_req_t *req, esp_err_t err)
+{
+    if (err == ESP_ERR_INVALID_ARG) {
+        return send_json_error(req, "400 Bad Request", "Invalid playback request");
+    }
+    if (err == ESP_ERR_NOT_FOUND) {
+        return send_json_error(req, "404 Not Found", "MIDI file was not found");
+    }
+    if (err == ESP_ERR_INVALID_STATE) {
+        return send_json_error(req, "409 Conflict",
+                               "Playback is unavailable; check hardware and SD card status");
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Playback command failed: %s", esp_err_to_name(err));
+        return send_json_error(req, "500 Internal Server Error", "Playback command failed");
+    }
+
+    httpd_resp_set_status(req, "202 Accepted");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"state\":\"accepted\"}");
+}
+
+static esp_err_t play_post_handler(httpd_req_t *req)
+{
+    if (req->content_len <= 0 || req->content_len > HTTP_MAX_CONTROL_REQUEST) {
+        return send_json_error(req, "400 Bad Request", "Invalid request size");
+    }
+
+    char body[HTTP_MAX_CONTROL_REQUEST + 1];
+    size_t received = 0;
+    while (received < (size_t)req->content_len) {
+        int result = httpd_req_recv(req, body + received,
+                                    (size_t)req->content_len - received);
+        if (result == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (result <= 0) {
+            return ESP_FAIL;
+        }
+        received += result;
+    }
+    body[received] = '\0';
+
+    cJSON *root = cJSON_Parse(body);
+    const cJSON *file = root == NULL ? NULL :
+                        cJSON_GetObjectItemCaseSensitive(root, "file");
+    if (!cJSON_IsString(file)) {
+        cJSON_Delete(root);
+        return send_json_error(req, "400 Bad Request", "A MIDI file name is required");
+    }
+
+    esp_err_t err = playback_controller_play(file->valuestring);
+    cJSON_Delete(root);
+    return send_playback_result(req, err);
+}
+
+static esp_err_t pause_post_handler(httpd_req_t *req)
+{
+    return send_playback_result(req, playback_controller_pause());
+}
+
+static esp_err_t resume_post_handler(httpd_req_t *req)
+{
+    return send_playback_result(req, playback_controller_resume());
+}
+
+static esp_err_t stop_post_handler(httpd_req_t *req)
+{
+    return send_playback_result(req, playback_controller_stop());
+}
+
+static esp_err_t next_post_handler(httpd_req_t *req)
+{
+    return send_playback_result(req, playback_controller_next());
 }
 
 static const httpd_uri_t s_root_uri = {
@@ -257,6 +495,42 @@ static const httpd_uri_t s_status_uri = {
     .handler = status_get_handler,
 };
 
+static const httpd_uri_t s_songs_uri = {
+    .uri = "/api/songs",
+    .method = HTTP_GET,
+    .handler = songs_get_handler,
+};
+
+static const httpd_uri_t s_play_uri = {
+    .uri = "/api/play",
+    .method = HTTP_POST,
+    .handler = play_post_handler,
+};
+
+static const httpd_uri_t s_pause_uri = {
+    .uri = "/api/pause",
+    .method = HTTP_POST,
+    .handler = pause_post_handler,
+};
+
+static const httpd_uri_t s_resume_uri = {
+    .uri = "/api/resume",
+    .method = HTTP_POST,
+    .handler = resume_post_handler,
+};
+
+static const httpd_uri_t s_stop_uri = {
+    .uri = "/api/stop",
+    .method = HTTP_POST,
+    .handler = stop_post_handler,
+};
+
+static const httpd_uri_t s_next_uri = {
+    .uri = "/api/next",
+    .method = HTTP_POST,
+    .handler = next_post_handler,
+};
+
 esp_err_t http_server_start(void)
 {
     if (s_server != NULL) {
@@ -268,7 +542,7 @@ esp_err_t http_server_start(void)
     config.stack_size = 8192;
     config.server_port = 80;
     config.max_open_sockets = 7;
-    config.max_uri_handlers = 5;
+    config.max_uri_handlers = 11;
     config.recv_wait_timeout = 15;
     config.lru_purge_enable = true;
 
@@ -284,6 +558,12 @@ esp_err_t http_server_start(void)
         &s_wifi_post_uri,
         &s_wifi_delete_uri,
         &s_status_uri,
+        &s_songs_uri,
+        &s_play_uri,
+        &s_pause_uri,
+        &s_resume_uri,
+        &s_stop_uri,
+        &s_next_uri,
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         err = httpd_register_uri_handler(s_server, uris[i]);
