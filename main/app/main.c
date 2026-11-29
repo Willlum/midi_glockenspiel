@@ -5,7 +5,7 @@
 #include "esp_log.h"
 #include "drv8912.h"
 #include "midi_io.h"
-#include "new_playback.h"
+#include "midi_playback.h"
 
 static const char *TAG = "drv8912";
 
@@ -19,7 +19,7 @@ static const char *TAG = "drv8912";
 #define LED_IO_0   32   // D2 (LED1)
 #define LED_IO_1   33   // D1 (LED2)
 #define N_DRV      3
-#define MIDI_FILE_PATH MOUNT_POINT "/XMAS.MID"
+#define MIDI_FILE_PATH MOUNT_POINT "/1.MID"
 
 static void blink_task(void *arg)
 {
@@ -41,10 +41,10 @@ static void blink_task(void *arg)
     }
 }
 
-static void new_playback_task(void *arg)
+static void midi_playback_task(void *arg)
 {
     drv8912_handle_t drv = (drv8912_handle_t)arg;
-    esp_err_t err = new_playback(MIDI_FILE_PATH, drv, -1, -1);
+    esp_err_t err = midi_playback(MIDI_FILE_PATH, drv, -1, -1);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Playback failed: %s", esp_err_to_name(err));
     }
@@ -113,7 +113,7 @@ void app_main(void)
     ESP_ERROR_CHECK(blink_task_created == pdPASS ? ESP_OK : ESP_FAIL);
 
     if (chain_verified) {
-        BaseType_t playback_task_created = xTaskCreate(new_playback_task, "midi_playback",
+        BaseType_t playback_task_created = xTaskCreate(midi_playback_task, "midi_playback",
                                                        8192, drv, 5, NULL);
         ESP_ERROR_CHECK(playback_task_created == pdPASS ? ESP_OK : ESP_FAIL);
     } else {

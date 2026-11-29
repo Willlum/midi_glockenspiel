@@ -4,7 +4,7 @@ set(srcs
     "app/midi_io.c"
     "app/solenoid.c"
     "app/midi_parser.c"
-    "app/new_playback.c"
+    "app/midi_playback.c"
 )
 
 set(include_dirs

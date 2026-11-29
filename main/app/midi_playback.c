@@ -4,16 +4,16 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "new_playback.h"
+#include "midi_playback.h"
 #include "midi_parser.h"
 #include "solenoid.h"
 
-static const char *TAG = "NEW_PLAYBACK";
+static const char *TAG = "MIDI_PLAYBACK";
 
-esp_err_t new_playback(const char *path,
-                       drv8912_handle_t driver,
-                       int16_t target_track,
-                       int16_t target_channel)
+esp_err_t midi_playback(const char *path,
+                        drv8912_handle_t driver,
+                        int16_t target_track,
+                        int16_t target_channel)
 {
     if (path == NULL || driver == NULL || target_track < -1 ||
         target_channel < -1 || target_channel > 15) {
