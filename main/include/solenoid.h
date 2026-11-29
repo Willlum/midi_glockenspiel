@@ -18,9 +18,21 @@ esp_err_t solenoid_init(const uint8_t* targetPins, const uint8_t enablePin);
 esp_err_t solenoid_init_drv(drv8912_handle_t driver);
 
 /**
+ * @brief Set and persist the shared PWM volume (0-100 percent).
+ * @return ESP_ERR_INVALID_STATE until solenoid_init_drv has completed.
+ */
+esp_err_t solenoid_set_volume_percent(uint8_t volume_percent);
+
+/**
+ * @brief Read the current shared PWM volume.
+ * @return ESP_ERR_INVALID_STATE until solenoid_init_drv has completed.
+ */
+esp_err_t solenoid_get_volume_percent(uint8_t *volume_percent);
+
+/**
  * @brief Trigger a solenoid strike based on a MIDI note
  * * @param midi_note The MIDI note number (0-127)
- * * @param velocity
+ * * @param velocity MIDI velocity; nonzero values use the configured system volume
  */
 esp_err_t solenoid_strike(uint8_t midiNote, uint8_t velocity);
 

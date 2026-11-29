@@ -6,6 +6,8 @@
 #include "drv8912.h"
 #include "midi_io.h"
 #include "midi_playback.h"
+#include "nvs_flash.h"
+#include "solenoid.h"
 
 static const char *TAG = "drv8912";
 
@@ -66,8 +68,9 @@ void app_main(void)
         .clock_speed_hz = 5000000,
     };
     drv8912_handle_t drv;
+    ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(drv8912_init(&config, &drv));
-    
+
     mount_sd();
     list_sd_contents(MOUNT_POINT);
     
@@ -113,6 +116,10 @@ void app_main(void)
     ESP_ERROR_CHECK(blink_task_created == pdPASS ? ESP_OK : ESP_FAIL);
 
     if (chain_verified) {
+        ESP_ERROR_CHECK(solenoid_init_drv(drv));
+        // Example: change the volume and persist it for future boots.
+        ESP_ERROR_CHECK(solenoid_set_volume_percent(45));
+
         BaseType_t playback_task_created = xTaskCreate(midi_playback_task, "midi_playback",
                                                        8192, drv, 5, NULL);
         ESP_ERROR_CHECK(playback_task_created == pdPASS ? ESP_OK : ESP_FAIL);

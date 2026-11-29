@@ -342,6 +342,107 @@ esp_err_t drv8912_clear_faults(drv8912_handle_t handle)
     return err;
 }
 
+static esp_err_t drv8912_update_register_bits(drv8912_handle_t handle,
+                                              uint8_t device,
+                                              uint8_t address,
+                                              uint8_t mask,
+                                              uint8_t value)
+{
+    if (handle == NULL || device >= handle->device_count || address > 0x3F) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t addresses[DRV8912_MAX_DEVICES];
+    uint8_t values[DRV8912_MAX_DEVICES] = {0};
+    for (uint8_t i = 0; i < handle->device_count; i++) {
+        addresses[i] = DRV8912_REG_IC_STAT;
+    }
+    addresses[device] = address;
+
+    xSemaphoreTake(handle->mutex, portMAX_DELAY);
+    esp_err_t err = drv8912_transfer(handle, addresses, values, true, false, values, NULL);
+    if (err == ESP_OK) {
+        values[device] = (values[device] & (uint8_t)~mask) | (value & mask);
+        for (uint8_t i = 0; i < handle->device_count; i++) {
+            if (i != device) {
+                addresses[i] = DRV8912_REG_IC_STAT;
+                values[i] = 0;
+            }
+        }
+        err = drv8912_transfer(handle, addresses, values, false, false, NULL, NULL);
+    }
+    xSemaphoreGive(handle->mutex);
+    return err;
+}
+
+esp_err_t drv8912_configure_pwm(drv8912_handle_t handle,
+                                uint8_t device,
+                                uint8_t channel,
+                                uint8_t pwm_channel,
+                                drv8912_pwm_frequency_t frequency,
+                                uint8_t duty)
+{
+    if (handle == NULL || device >= handle->device_count || channel == 0 ||
+        channel > DRV8912_CHANNELS_PER_DEVICE || pwm_channel == 0 ||
+        pwm_channel > 4 || (unsigned)frequency > DRV8912_PWM_FREQ_2000_HZ) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const uint8_t map_register =
+        DRV8912_REG_PWM_MAP_CTRL_1 + (channel - 1) / 4;
+    const uint8_t map_shift = 2 * ((channel - 1) % 4);
+    const uint8_t map_mask = (uint8_t)(0x03U << map_shift);
+    esp_err_t err = drv8912_update_register_bits(
+        handle, device, map_register, map_mask,
+        (uint8_t)((pwm_channel - 1) << map_shift));
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    const uint8_t frequency_shift = 2 * (pwm_channel - 1);
+    const uint8_t frequency_mask = (uint8_t)(0x03U << frequency_shift);
+    err = drv8912_update_register_bits(
+        handle, device, DRV8912_REG_PWM_FREQ_CTRL, frequency_mask,
+        (uint8_t)((unsigned)frequency << frequency_shift));
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = drv8912_set_pwm_duty(handle, device, pwm_channel, duty);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    const uint8_t generator_disable_bit = (uint8_t)(1U << (3 + pwm_channel));
+    err = drv8912_update_register_bits(handle, device, DRV8912_REG_PWM_CTRL_2,
+                                       generator_disable_bit, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    const uint8_t pwm_control_register = channel <= 8
+                                             ? DRV8912_REG_PWM_CTRL_1
+                                             : DRV8912_REG_PWM_CTRL_2;
+    const uint8_t pwm_enable_bit =
+        (uint8_t)(1U << (channel <= 8 ? channel - 1 : channel - 9));
+    return drv8912_update_register_bits(handle, device, pwm_control_register,
+                                        pwm_enable_bit, pwm_enable_bit);
+}
+
+esp_err_t drv8912_set_pwm_duty(drv8912_handle_t handle,
+                               uint8_t device,
+                               uint8_t pwm_channel,
+                               uint8_t duty)
+{
+    if (handle == NULL || device >= handle->device_count ||
+        pwm_channel == 0 || pwm_channel > 4) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const uint8_t address = DRV8912_REG_PWM_DUTY_CTRL_1 + pwm_channel - 1;
+    return drv8912_write_register(handle, device, address, duty);
+}
+
 // Enable or disable one half-bridge (high-side or low-side) on one device in the chain.
 esp_err_t drv8912_set_half_bridge(drv8912_handle_t handle,
                                   uint8_t device,

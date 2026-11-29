@@ -6,6 +6,7 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "esp_attr.h"
+#include "nvs.h"
 #include "note_map.h"
 #include "solenoid.h"
 
@@ -13,6 +14,10 @@ static const char *TAG2 = "SOLENOID";
 
 #define DRV_SOLENOID_PULSE_MS 10
 #define DRV_NOTE_QUEUE_LENGTH 32
+#define SOLENOID_PWM_CHANNEL 1
+#define SOLENOID_DEFAULT_VOLUME_PERCENT 50
+#define SOLENOID_VOLUME_NVS_NAMESPACE "midi_glock"
+#define SOLENOID_VOLUME_NVS_KEY "volume"
 
 typedef enum {
     DRV_NOTE_COMMAND_STRIKE,
@@ -32,8 +37,73 @@ static bool gpio_solenoids_initialized;
 static drv8912_handle_t drv_handle;
 static QueueHandle_t drv_note_queue;
 static SemaphoreHandle_t drv_stop_ack;
+static SemaphoreHandle_t volume_mutex;
+static uint8_t system_volume_percent = SOLENOID_DEFAULT_VOLUME_PERCENT;
 
 volatile bool playbackAbortFlag = false;
+
+static uint8_t volume_percent_to_pwm_duty(uint8_t volume_percent)
+{
+    return (uint8_t)(((uint16_t)volume_percent * 255 + 50) / 100);
+}
+
+static esp_err_t load_volume_percent(uint8_t *volume_percent)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(SOLENOID_VOLUME_NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        *volume_percent = SOLENOID_DEFAULT_VOLUME_PERCENT;
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = nvs_get_u8(nvs, SOLENOID_VOLUME_NVS_KEY, volume_percent);
+    nvs_close(nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        *volume_percent = SOLENOID_DEFAULT_VOLUME_PERCENT;
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    return *volume_percent <= 100 ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+static esp_err_t save_volume_percent(uint8_t volume_percent)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(SOLENOID_VOLUME_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = nvs_set_u8(nvs, SOLENOID_VOLUME_NVS_KEY, volume_percent);
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    return err;
+}
+
+static esp_err_t apply_volume_to_drivers(uint8_t volume_percent)
+{
+    const uint8_t device_count = drv8912_get_device_count(drv_handle);
+    if (device_count == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    const uint8_t duty = volume_percent_to_pwm_duty(volume_percent);
+    for (uint8_t device = 0; device < device_count; device++) {
+        esp_err_t err = drv8912_set_pwm_duty(drv_handle, device,
+                                             SOLENOID_PWM_CHANNEL, duty);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    return ESP_OK;
+}
 
 static esp_err_t set_drv_note_output(uint8_t midi_note, bool enabled)
 {
@@ -202,14 +272,41 @@ esp_err_t solenoid_init_drv(drv8912_handle_t driver)
         return drv_handle == driver ? ESP_OK : ESP_ERR_INVALID_STATE;
     }
 
+    uint8_t initial_volume_percent;
+    esp_err_t err = load_volume_percent(&initial_volume_percent);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    const uint8_t duty = volume_percent_to_pwm_duty(initial_volume_percent);
+    // Sharing one generator per chip keeps the system volume uniform across notes.
+    for (uint8_t midi_note = NOTE_MAP_MIN_MIDI_NOTE;
+         midi_note <= NOTE_MAP_MAX_MIDI_NOTE; midi_note++) {
+        const note_map_entry_t *output = note_map_get(midi_note);
+        if (output == NULL) {
+            return ESP_ERR_INVALID_ARG;
+        }
+
+        err = drv8912_configure_pwm(
+            driver, output->device_index, output->channel, SOLENOID_PWM_CHANNEL,
+            DRV8912_PWM_FREQ_2000_HZ, duty);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+
     QueueHandle_t queue = xQueueCreate(DRV_NOTE_QUEUE_LENGTH, sizeof(drv_note_command_t));
     SemaphoreHandle_t stop_ack = xSemaphoreCreateBinary();
-    if (queue == NULL || stop_ack == NULL) {
+    SemaphoreHandle_t volume_lock = xSemaphoreCreateMutex();
+    if (queue == NULL || stop_ack == NULL || volume_lock == NULL) {
         if (queue != NULL) {
             vQueueDelete(queue);
         }
         if (stop_ack != NULL) {
             vSemaphoreDelete(stop_ack);
+        }
+        if (volume_lock != NULL) {
+            vSemaphoreDelete(volume_lock);
         }
         return ESP_ERR_NO_MEM;
     }
@@ -217,21 +314,81 @@ esp_err_t solenoid_init_drv(drv8912_handle_t driver)
     drv_handle = driver;
     drv_note_queue = queue;
     drv_stop_ack = stop_ack;
+    volume_mutex = volume_lock;
+    system_volume_percent = initial_volume_percent;
     BaseType_t task_created = xTaskCreate(drv_note_task, "drv_note_out", 4096,
                                           NULL, 6, NULL);
     if (task_created != pdPASS) {
         drv_note_queue = NULL;
         drv_stop_ack = NULL;
+        volume_mutex = NULL;
         drv_handle = NULL;
         vQueueDelete(queue);
         vSemaphoreDelete(stop_ack);
+        vSemaphoreDelete(volume_lock);
         return ESP_ERR_NO_MEM;
     }
 
     return ESP_OK;
 }
 
+esp_err_t solenoid_set_volume_percent(uint8_t volume_percent)
+{
+    if (volume_percent > 100) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (drv_handle == NULL || volume_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(volume_mutex, portMAX_DELAY);
+    const uint8_t previous_volume_percent = system_volume_percent;
+    esp_err_t err = apply_volume_to_drivers(volume_percent);
+    if (err != ESP_OK) {
+        esp_err_t rollback_err = apply_volume_to_drivers(previous_volume_percent);
+        if (rollback_err != ESP_OK) {
+            ESP_LOGE(TAG2, "Failed to restore previous volume after PWM update error: %s",
+                     esp_err_to_name(rollback_err));
+        }
+        xSemaphoreGive(volume_mutex);
+        return err;
+    }
+
+    err = save_volume_percent(volume_percent);
+    if (err != ESP_OK) {
+        esp_err_t rollback_err = apply_volume_to_drivers(previous_volume_percent);
+        if (rollback_err != ESP_OK) {
+            ESP_LOGE(TAG2, "Failed to restore previous volume after NVS error: %s",
+                     esp_err_to_name(rollback_err));
+        }
+        xSemaphoreGive(volume_mutex);
+        return err;
+    }
+
+    system_volume_percent = volume_percent;
+    xSemaphoreGive(volume_mutex);
+    return ESP_OK;
+}
+
+esp_err_t solenoid_get_volume_percent(uint8_t *volume_percent)
+{
+    if (volume_percent == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (drv_handle == NULL || volume_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(volume_mutex, portMAX_DELAY);
+    *volume_percent = system_volume_percent;
+    xSemaphoreGive(volume_mutex);
+    return ESP_OK;
+}
+
 esp_err_t solenoid_strike(uint8_t midiNote, uint8_t velocity) {
+    if (velocity > 127) {
+        return ESP_ERR_INVALID_ARG;
+    }
     if (velocity == 0) {
         return ESP_OK;
     }
