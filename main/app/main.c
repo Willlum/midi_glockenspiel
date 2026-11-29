@@ -10,6 +10,7 @@
 #include "net_manager.h"
 #include "device_status.h"
 #include "playback_controller.h"
+#include "solenoid.h"
 
 static const char *TAG = "drv8912";
 
@@ -117,7 +118,13 @@ void app_main(void)
 
     device_status_set_driver(true, read_err == ESP_OK, chain_verified,
                              N_DRV, status, report);
-    esp_err_t playback_err = playback_controller_init(drv, chain_verified);
+    esp_err_t solenoid_err = chain_verified ? solenoid_init_drv(drv) : ESP_ERR_INVALID_STATE;
+    if (chain_verified && solenoid_err != ESP_OK) {
+        ESP_LOGE(TAG, "Solenoid volume initialization failed: %s",
+                 esp_err_to_name(solenoid_err));
+    }
+    esp_err_t playback_err = playback_controller_init(
+        drv, chain_verified && solenoid_err == ESP_OK);
     if (playback_err != ESP_OK) {
         ESP_LOGE(TAG, "Could not initialize web playback controls: %s",
                  esp_err_to_name(playback_err));

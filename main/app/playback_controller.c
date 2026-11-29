@@ -6,13 +6,16 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "esp_log.h"
 #include "midi_parser.h"
 #include "midi_playback.h"
 #include "playback_controller.h"
+#include "solenoid.h"
 
 #define PLAYBACK_TASK_STACK_SIZE 8192
 #define PLAYBACK_TASK_PRIORITY 10
 
+static const char *TAG = "playback";
 static drv8912_handle_t s_driver;
 static SemaphoreHandle_t s_status_mutex;
 static TaskHandle_t s_task;
@@ -22,6 +25,7 @@ static playback_status_t s_status = {
 static char s_pending_file[MIDI_IO_FILENAME_MAX + 1];
 static bool s_pending;
 static bool s_stop_requested;
+static bool s_volume_save_pending;
 static bool s_initialized;
 static portMUX_TYPE s_init_lock = portMUX_INITIALIZER_UNLOCKED;
 
@@ -83,6 +87,16 @@ static void playback_task(void *arg)
                                 : midi_playback(path, s_driver, -1, -1);
 
             xSemaphoreTake(s_status_mutex, portMAX_DELAY);
+            if (s_volume_save_pending) {
+                esp_err_t save_err = solenoid_save_volume();
+                s_status.volume_save_error = save_err;
+                if (save_err == ESP_OK) {
+                    s_volume_save_pending = false;
+                } else {
+                    ESP_LOGE(TAG, "Could not persist volume after playback: %s",
+                             esp_err_to_name(save_err));
+                }
+            }
             bool has_pending = s_pending;
             if (!has_pending) {
                 s_status.state = s_stop_requested || err == ESP_OK
@@ -286,6 +300,38 @@ esp_err_t playback_controller_next(void)
     return playback_controller_play(next_file);
 }
 
+esp_err_t playback_controller_set_volume(uint8_t volume_percent)
+{
+    if (volume_percent > 100) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!is_initialized()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_status_mutex, portMAX_DELAY);
+    if (!s_status.ready) {
+        xSemaphoreGive(s_status_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    bool playback_active = s_status.state == PLAYBACK_STATE_STARTING ||
+                           s_status.state == PLAYBACK_STATE_PLAYING ||
+                           s_status.state == PLAYBACK_STATE_PAUSED ||
+                           s_status.state == PLAYBACK_STATE_STOPPING;
+    esp_err_t err = playback_active
+                        ? solenoid_set_volume_percent_runtime(volume_percent)
+                        : solenoid_set_volume_percent(volume_percent);
+    if (err == ESP_OK) {
+        s_volume_save_pending = playback_active;
+        s_status.volume_save_error = ESP_OK;
+    } else if (!playback_active) {
+        s_status.volume_save_error = err;
+    }
+    xSemaphoreGive(s_status_mutex);
+    return err;
+}
+
 void playback_controller_get_status(playback_status_t *status)
 {
     if (status == NULL) {
@@ -301,5 +347,12 @@ void playback_controller_get_status(playback_status_t *status)
 
     xSemaphoreTake(s_status_mutex, portMAX_DELAY);
     *status = s_status;
+    status->volume_save_pending = s_volume_save_pending;
+    status->volume_available =
+        solenoid_get_volume_percent(&status->volume_percent) == ESP_OK;
+    if (status->volume_available) {
+        status->volume_available =
+            solenoid_get_pwm_percent(&status->pwm_percent) == ESP_OK;
+    }
     xSemaphoreGive(s_status_mutex);
 }

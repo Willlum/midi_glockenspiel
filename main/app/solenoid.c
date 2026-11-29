@@ -15,9 +15,11 @@ static const char *TAG2 = "SOLENOID";
 #define DRV_SOLENOID_PULSE_MS 10
 #define DRV_NOTE_QUEUE_LENGTH 32
 #define SOLENOID_PWM_CHANNEL 1
-#define SOLENOID_DEFAULT_VOLUME_PERCENT 50
+#define SOLENOID_DEFAULT_VOLUME_PERCENT 40
+#define SOLENOID_MIN_PWM_PERCENT 30
+#define SOLENOID_MAX_PWM_PERCENT 100
 #define SOLENOID_VOLUME_NVS_NAMESPACE "midi_glock"
-#define SOLENOID_VOLUME_NVS_KEY "volume"
+#define SOLENOID_VOLUME_NVS_KEY "volume_level"
 
 typedef enum {
     DRV_NOTE_COMMAND_STRIKE,
@@ -42,9 +44,17 @@ static uint8_t system_volume_percent = SOLENOID_DEFAULT_VOLUME_PERCENT;
 
 volatile bool playbackAbortFlag = false;
 
+static uint8_t volume_percent_to_pwm_percent(uint8_t volume_percent)
+{
+    return (uint8_t)(SOLENOID_MIN_PWM_PERCENT +
+                     ((uint16_t)volume_percent *
+                      (SOLENOID_MAX_PWM_PERCENT - SOLENOID_MIN_PWM_PERCENT) + 50) / 100);
+}
+
 static uint8_t volume_percent_to_pwm_duty(uint8_t volume_percent)
 {
-    return (uint8_t)(((uint16_t)volume_percent * 255 + 50) / 100);
+    uint8_t pwm_percent = volume_percent_to_pwm_percent(volume_percent);
+    return (uint8_t)(((uint16_t)pwm_percent * 255 + 50) / 100);
 }
 
 static esp_err_t load_volume_percent(uint8_t *volume_percent)
@@ -332,7 +342,7 @@ esp_err_t solenoid_init_drv(drv8912_handle_t driver)
     return ESP_OK;
 }
 
-esp_err_t solenoid_set_volume_percent(uint8_t volume_percent)
+static esp_err_t set_volume_percent(uint8_t volume_percent, bool persist)
 {
     if (volume_percent > 100) {
         return ESP_ERR_INVALID_ARG;
@@ -354,20 +364,44 @@ esp_err_t solenoid_set_volume_percent(uint8_t volume_percent)
         return err;
     }
 
-    err = save_volume_percent(volume_percent);
-    if (err != ESP_OK) {
-        esp_err_t rollback_err = apply_volume_to_drivers(previous_volume_percent);
-        if (rollback_err != ESP_OK) {
-            ESP_LOGE(TAG2, "Failed to restore previous volume after NVS error: %s",
-                     esp_err_to_name(rollback_err));
+    if (persist) {
+        err = save_volume_percent(volume_percent);
+        if (err != ESP_OK) {
+            esp_err_t rollback_err = apply_volume_to_drivers(previous_volume_percent);
+            if (rollback_err != ESP_OK) {
+                ESP_LOGE(TAG2, "Failed to restore previous volume after NVS error: %s",
+                         esp_err_to_name(rollback_err));
+            }
+            xSemaphoreGive(volume_mutex);
+            return err;
         }
-        xSemaphoreGive(volume_mutex);
-        return err;
     }
 
     system_volume_percent = volume_percent;
     xSemaphoreGive(volume_mutex);
     return ESP_OK;
+}
+
+esp_err_t solenoid_set_volume_percent(uint8_t volume_percent)
+{
+    return set_volume_percent(volume_percent, true);
+}
+
+esp_err_t solenoid_set_volume_percent_runtime(uint8_t volume_percent)
+{
+    return set_volume_percent(volume_percent, false);
+}
+
+esp_err_t solenoid_save_volume(void)
+{
+    if (drv_handle == NULL || volume_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(volume_mutex, portMAX_DELAY);
+    esp_err_t err = save_volume_percent(system_volume_percent);
+    xSemaphoreGive(volume_mutex);
+    return err;
 }
 
 esp_err_t solenoid_get_volume_percent(uint8_t *volume_percent)
@@ -381,6 +415,21 @@ esp_err_t solenoid_get_volume_percent(uint8_t *volume_percent)
 
     xSemaphoreTake(volume_mutex, portMAX_DELAY);
     *volume_percent = system_volume_percent;
+    xSemaphoreGive(volume_mutex);
+    return ESP_OK;
+}
+
+esp_err_t solenoid_get_pwm_percent(uint8_t *pwm_percent)
+{
+    if (pwm_percent == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (drv_handle == NULL || volume_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(volume_mutex, portMAX_DELAY);
+    *pwm_percent = volume_percent_to_pwm_percent(system_volume_percent);
     xSemaphoreGive(volume_mutex);
     return ESP_OK;
 }

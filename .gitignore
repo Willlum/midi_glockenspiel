@@ -5,3 +5,4 @@ sdkconfig.ci
 sdkconfig.old
 *.lock
 sdkconfig
+midi_glock_pcb/.history

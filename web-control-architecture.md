@@ -102,13 +102,14 @@ The page uses plain HTTP for commands and one WebSocket for everything that chan
 | DELETE | `/api/songs/{name}` | — | Delete a song and its scan cache |
 | POST | `/api/play` | `{"file": "song.mid"}` | Play the selected MIDI file |
 | POST | `/api/pause`, `/api/resume`, `/api/stop`, `/api/next` | — | Pause/resume playback, stop, or skip to the next alphabetically listed file |
+| POST | `/api/volume` | `{"value": 0..100}` | Set global logical volume; maps linearly to 30–100% PWM |
 | POST | `/api/seek` | `{"ms": 42000}` | Jump within the song |
 | GET / POST / DELETE | `/api/queue` | `{"song", "channels", "shift"}` to add; `?index=` to remove | Read, add to, remove from the queue |
 | POST | `/api/test/{note}` | — | Strike one bar (calibration) |
 | GET | `/api/wifi/scan` | — | Networks in range (setup page) |
 | POST | `/api/wifi` | `{"ssid", "password"}` | Save and join; reply carries the new IP |
 | DELETE | `/api/wifi` | — | Forget the network, start the setup hotspot |
-| GET | `/api/status` | — | Network, hardware, SD-card, and playback status |
+| GET | `/api/status` | — | Network, hardware, SD-card, playback, and volume status |
 
 **WebSocket `/ws`.** On connect the ESP32 sends one `snapshot` message; after that it sends only what changed. The page never polls.
 
@@ -134,6 +135,7 @@ One page, built into the firmware and served from flash. It works offline on the
 | --- | --- | --- |
 | Now playing | Current song and playback state | Play, pause, resume, stop, and skip to the next file |
 | Library | MIDI files found on the SD card | Play a listed file |
+| Global volume | 0–100 slider and the resulting PWM percentage | Adjust all driver channels together |
 | Song detail | The 16-channel table: instrument name, track name, note count, range, suggested shift; channel 10 marked as drums | Tick channels, change the octave shift per channel, then play or queue |
 | Queue | Upcoming songs with their channel choice | Reorder, remove, clear, repeat |
 | Settings | Wi-Fi network, signal, IP, firmware version, fault list | Test a bar, forget Wi-Fi |
@@ -145,6 +147,8 @@ How it is built and served:
 - **Built into the app image** with ESP-IDF `EMBED_FILES`, already gzipped; the server sends it with `Content-Encoding: gzip`. A firmware update ships the matching page, so page and API never drift apart.
 - **Live updates** come only from the WebSocket; the page reconnects every 2 s if the socket drops and asks for a fresh snapshot.
 - **Phone-friendly layout**, since the instrument will often be controlled from a phone.
+
+The slider defaults to 40% when no web-selected value is stored. Its value is saved separately from the PWM duty and maps linearly to 30–100% PWM.
 
 ## Core split
 
@@ -170,7 +174,7 @@ Rules that keep the split real:
 2. **Install hardware interrupts from core 1.** An ESP32 interrupt runs on the core that installed it. A `hw_init` task pinned to core 1 calls `spi_bus_initialize()`, installs the nFAULT GPIO interrupt and creates the strike timer (`gptimer`), then exits.
 3. **No hardware work in `esp_timer` callbacks.** The `esp_timer` task lives on core 0, so the interim per-bar off-timers in `glock_strike()` move into the actuator's `gptimer` schedule.
 4. **Three queues, nothing else shared.** Commands go core 0 → 1 on `cmd_q`; status and faults go core 1 → 0 on `status_q`; upload data goes core 0 → 1 through a FreeRTOS stream buffer. No other globals cross cores.
-5. **No flash writes during playback.** Writing flash (NVS, firmware update) stops the cache on both cores, which freezes core 1 and its PSRAM song buffer for milliseconds. Wi-Fi settings are stored only from the setup page, the Wi-Fi driver keeps runtime data in RAM (`esp_wifi_set_storage(WIFI_STORAGE_RAM)`), and a firmware update is refused while a song plays. The strike timer interrupt and its data sit in IRAM and DRAM so an active strike still releases on time.
+5. **No flash writes during playback.** Writing flash (NVS, firmware update) stops the cache on both cores, which freezes core 1 and its PSRAM song buffer for milliseconds. Wi-Fi settings are stored only from the setup page, the Wi-Fi driver keeps runtime data in RAM (`esp_wifi_set_storage(WIFI_STORAGE_RAM)`), and a firmware update is refused while a song plays. Volume changes apply immediately in RAM during playback and are saved to NVS after playback stops. The strike timer interrupt and its data sit in IRAM and DRAM so an active strike still releases on time.
 6. **Core 1 tasks block, never spin long.** The idle task on each core feeds the task watchdog; a waiting task sleeps on a notification from the strike timer.
 7. **No logging in the core 1 hot path.** UART output is shared by both cores and can stall the caller.
 

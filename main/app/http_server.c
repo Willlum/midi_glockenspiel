@@ -28,6 +28,12 @@ static const char setup_page[] =
     "<section><h2>Hardware</h2><p id=\"hardware\">Loading...</p><ul id=\"drivers\"></ul></section>"
     "<section><h2>SD card library</h2><button id=\"refresh-songs\" type=\"button\">Refresh files</button>"
     "<ul id=\"songs\"></ul></section>"
+    "<section><h2>Global volume</h2><label for=\"volume\">Volume: "
+    "<output id=\"volume-value\">--</output></label>"
+    "<input id=\"volume\" type=\"range\" min=\"0\" max=\"100\" step=\"1\" "
+    "aria-label=\"Global volume\">"
+    "<p>Output PWM: <span id=\"pwm-value\">--</span>% (mapped to 30–100%).</p>"
+    "<p id=\"volume-save-status\"></p></section>"
     "<section><h2>Playback</h2><p id=\"playback\">Not ready</p>"
     "<button id=\"pause\" type=\"button\">Pause</button><button id=\"resume\" type=\"button\">Resume</button>"
     "<button id=\"next\" type=\"button\">Skip to next file</button>"
@@ -41,6 +47,7 @@ static const char setup_page[] =
     "<p id=\"message\" role=\"status\"></p>"
     "<script>"
     "const ssid=document.querySelector('#ssid'),msg=document.querySelector('#message');"
+    "const volume=document.querySelector('#volume');"
     "async function scan(){msg.textContent='Scanning...';try{const r=await fetch('/api/wifi/scan');"
     "if(!r.ok)throw Error('Network scan failed');const a=await r.json();ssid.replaceChildren();"
     "for(const n of a.networks){const o=document.createElement('option');o.value=n.ssid;"
@@ -79,6 +86,13 @@ static const char setup_page[] =
     "d.report.toString(16).padStart(2,'0')+')';drivers.append(li)}"
     "const p=s.playback;document.querySelector('#playback').textContent=p.state+"
     "(p.file?' - '+p.file:'')+(p.error?': '+p.error:'');"
+    "volume.disabled=!p.volumeAvailable;"
+    "if(p.volumeAvailable&&document.activeElement!==volume){volume.value=p.volumePercent;"
+    "document.querySelector('#volume-value').textContent=p.volumePercent+'%';"
+    "document.querySelector('#pwm-value').textContent=p.pwmPercent;}"
+    "document.querySelector('#volume-save-status').textContent=!p.volumeAvailable?'Volume unavailable':"
+    "p.volumeSaveError?'Volume save failed: '+p.volumeSaveError:"
+    "p.volumeSavePending?'Will save when playback stops':'';"
     "document.querySelector('#pause').disabled=p.state!=='playing';"
     "document.querySelector('#resume').disabled=p.state!=='paused';"
     "document.querySelector('#next').disabled=!p.ready||h.sdCard!=='mounted';"
@@ -91,6 +105,10 @@ static const char setup_page[] =
     "document.querySelector('#resume').onclick=()=>command('/api/resume');"
     "document.querySelector('#next').onclick=()=>command('/api/next');"
     "document.querySelector('#stop').onclick=()=>command('/api/stop');"
+    "volume.addEventListener('input',()=>{const v=Number(volume.value);"
+    "document.querySelector('#volume-value').textContent=v+'%';"
+    "document.querySelector('#pwm-value').textContent=Math.round(30+v*0.70)});"
+    "volume.addEventListener('change',()=>command('/api/volume',{value:Number(volume.value)}));"
     "loadSongs();refreshStatus();setInterval(refreshStatus,2000);"
     "</script></html>";
 
@@ -331,6 +349,29 @@ static esp_err_t status_get_handler(httpd_req_t *req)
         cJSON_Delete(root);
         return ESP_ERR_NO_MEM;
     }
+    if (cJSON_AddBoolToObject(playback_json, "volumeAvailable",
+                              playback.volume_available) == NULL ||
+        cJSON_AddBoolToObject(playback_json, "volumeSavePending",
+                              playback.volume_save_pending) == NULL ||
+        cJSON_AddStringToObject(playback_json, "volumeSaveError",
+                                playback.volume_save_error == ESP_OK ? "" :
+                                esp_err_to_name(playback.volume_save_error)) == NULL) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+    if (playback.volume_available) {
+        if (cJSON_AddNumberToObject(playback_json, "volumePercent",
+                                    playback.volume_percent) == NULL ||
+            cJSON_AddNumberToObject(playback_json, "pwmPercent",
+                                    playback.pwm_percent) == NULL) {
+            cJSON_Delete(root);
+            return ESP_ERR_NO_MEM;
+        }
+    } else if (cJSON_AddNullToObject(playback_json, "volumePercent") == NULL ||
+               cJSON_AddNullToObject(playback_json, "pwmPercent") == NULL) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
 
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -445,6 +486,52 @@ static esp_err_t play_post_handler(httpd_req_t *req)
     return send_playback_result(req, err);
 }
 
+static esp_err_t volume_post_handler(httpd_req_t *req)
+{
+    if (req->content_len <= 0 || req->content_len > HTTP_MAX_CONTROL_REQUEST) {
+        return send_json_error(req, "400 Bad Request", "Invalid request size");
+    }
+
+    char body[HTTP_MAX_CONTROL_REQUEST + 1];
+    size_t received = 0;
+    while (received < (size_t)req->content_len) {
+        int result = httpd_req_recv(req, body + received,
+                                    (size_t)req->content_len - received);
+        if (result == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (result <= 0) {
+            return ESP_FAIL;
+        }
+        received += result;
+    }
+    body[received] = '\0';
+
+    cJSON *root = cJSON_Parse(body);
+    const cJSON *value = root == NULL ? NULL :
+                         cJSON_GetObjectItemCaseSensitive(root, "value");
+    if (!cJSON_IsNumber(value) || value->valuedouble < 0 ||
+        value->valuedouble > 100 || value->valuedouble != value->valueint) {
+        cJSON_Delete(root);
+        return send_json_error(req, "400 Bad Request",
+                               "Volume must be an integer from 0 to 100");
+    }
+
+    esp_err_t err = playback_controller_set_volume((uint8_t)value->valueint);
+    cJSON_Delete(root);
+    if (err == ESP_ERR_INVALID_STATE) {
+        return send_json_error(req, "409 Conflict", "Volume control is unavailable");
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not set volume: %s", esp_err_to_name(err));
+        return send_json_error(req, "500 Internal Server Error", "Could not set volume");
+    }
+
+    httpd_resp_set_status(req, "202 Accepted");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"state\":\"accepted\"}");
+}
+
 static esp_err_t pause_post_handler(httpd_req_t *req)
 {
     return send_playback_result(req, playback_controller_pause());
@@ -507,6 +594,12 @@ static const httpd_uri_t s_play_uri = {
     .handler = play_post_handler,
 };
 
+static const httpd_uri_t s_volume_uri = {
+    .uri = "/api/volume",
+    .method = HTTP_POST,
+    .handler = volume_post_handler,
+};
+
 static const httpd_uri_t s_pause_uri = {
     .uri = "/api/pause",
     .method = HTTP_POST,
@@ -542,7 +635,7 @@ esp_err_t http_server_start(void)
     config.stack_size = 8192;
     config.server_port = 80;
     config.max_open_sockets = 7;
-    config.max_uri_handlers = 11;
+    config.max_uri_handlers = 12;
     config.recv_wait_timeout = 15;
     config.lru_purge_enable = true;
 
@@ -560,6 +653,7 @@ esp_err_t http_server_start(void)
         &s_status_uri,
         &s_songs_uri,
         &s_play_uri,
+        &s_volume_uri,
         &s_pause_uri,
         &s_resume_uri,
         &s_stop_uri,
