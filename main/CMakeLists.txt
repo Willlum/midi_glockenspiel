@@ -5,6 +5,8 @@ set(srcs
     "app/solenoid.c"
     "app/midi_parser.c"
     "app/midi_playback.c"
+    "app/net_manager.c"
+    "app/http_server.c"
 )
 
 set(include_dirs
@@ -17,5 +19,5 @@ set(requires driver fatfs esp_timer)
 idf_component_register(SRCS "${srcs}"
                        INCLUDE_DIRS "${include_dirs}"
                        REQUIRES "${requires}"
-                       PRIV_REQUIRES esp_http_server esp_wifi esp_netif nvs_flash esp_event
+                       PRIV_REQUIRES esp_http_server esp_wifi esp_netif nvs_flash esp_event json
 )

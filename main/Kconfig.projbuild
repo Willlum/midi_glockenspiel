@@ -1,0 +1,10 @@
+menu "Glockenspiel web control"
+
+config GLOCK_SETUP_AP_PASSWORD
+    string "Setup hotspot password"
+    default ""
+    help
+        Per-device WPA2 password printed on the enclosure label.
+        Set this locally before flashing. Do not commit the configured value.
+
+endmenu
