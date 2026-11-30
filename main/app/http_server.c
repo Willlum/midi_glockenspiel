@@ -1,5 +1,9 @@
+#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 
 #include "cJSON.h"
 #include "esp_http_server.h"
@@ -12,6 +16,9 @@
 
 #define HTTP_MAX_WIFI_REQUEST 256
 #define HTTP_MAX_CONTROL_REQUEST 320
+#define HTTP_MAX_SONG_QUERY (MIDI_IO_FILENAME_MAX * 3 + 5)
+#define HTTP_MAX_SONG_UPLOAD_SIZE (1024 * 1024)
+#define SONG_UPLOAD_TEMP_PATH MOUNT_POINT "/WEBUPLD.TMP"
 
 static const char *TAG = "setup_http";
 static httpd_handle_t s_server;
@@ -27,6 +34,9 @@ static const char setup_page[] =
     "<section><h2>Network</h2><p id=\"network\">Loading...</p></section>"
     "<section><h2>Hardware</h2><p id=\"hardware\">Loading...</p><ul id=\"drivers\"></ul></section>"
     "<section><h2>SD card library</h2><button id=\"refresh-songs\" type=\"button\">Refresh files</button>"
+    "<label for=\"song-files\">Upload MIDI files (.mid or .midi, up to 1 MiB each)</label>"
+    "<input id=\"song-files\" type=\"file\" accept=\".mid,.midi\" multiple>"
+    "<button id=\"upload-songs\" type=\"button\">Upload selected files</button>"
     "<ul id=\"songs\"></ul></section>"
     "<section><h2>Global volume</h2><label for=\"volume\">Volume: "
     "<output id=\"volume-value\">--</output></label>"
@@ -48,6 +58,7 @@ static const char setup_page[] =
     "<script>"
     "const ssid=document.querySelector('#ssid'),msg=document.querySelector('#message');"
     "const volume=document.querySelector('#volume');"
+    "let playbackIsActive=false;"
     "async function scan(){msg.textContent='Scanning...';try{const r=await fetch('/api/wifi/scan');"
     "if(!r.ok)throw Error('Network scan failed');const a=await r.json();ssid.replaceChildren();"
     "for(const n of a.networks){const o=document.createElement('option');o.value=n.ssid;"
@@ -66,11 +77,28 @@ static const char setup_page[] =
     "const r=await fetch(path,options),d=await r.json();if(!r.ok)throw Error(d.error||'Command failed');"
     "msg.textContent=d.message||'Command accepted';await refreshStatus()}catch(e){msg.textContent=e.message}}"
     "async function play(name){await command('/api/play',{file:name})}"
+    "async function deleteSong(name){if(!confirm('Delete '+name+'? This cannot be undone.'))return;"
+    "msg.textContent='Deleting '+name+'...';try{const r=await fetch('/api/songs?name='+"
+    "encodeURIComponent(name),{method:'DELETE'}),d=await r.json();"
+    "if(!r.ok)throw Error(d.error||'Could not delete '+name);msg.textContent='Deleted '+name;"
+    "await loadSongs()}catch(e){msg.textContent=e.message}}"
+    "async function uploadSongs(){const picker=document.querySelector('#song-files');"
+    "const files=Array.from(picker.files);if(!files.length){msg.textContent='Select MIDI files to upload.';return}"
+    "let uploaded=0;try{for(const file of files){msg.textContent='Uploading '+file.name+' ('+"
+    "(uploaded+1)+'/'+files.length+')...';const r=await fetch('/api/songs?name='+"
+    "encodeURIComponent(file.name),{method:'PUT',headers:{'Content-Type':'application/octet-stream'},body:file});"
+    "const d=await r.json();if(!r.ok)throw Error(file.name+': '+(d.error||'Upload failed'));uploaded++}"
+    "picker.value='';msg.textContent='Uploaded '+uploaded+' file'+(uploaded===1?'':'s')+'.'}"
+    "catch(e){msg.textContent=(uploaded?'Uploaded '+uploaded+' of '+files.length+'. ':'')+e.message}"
+    "finally{await loadSongs()}}"
     "async function loadSongs(){try{const r=await fetch('/api/songs'),d=await r.json();"
     "if(!r.ok)throw Error(d.error||'Could not load SD card files');const list=document.querySelector('#songs');"
     "list.replaceChildren();for(const song of d.songs){const li=document.createElement('li');"
     "li.append(document.createTextNode(song.name+' ('+song.size+' bytes) '));"
-    "li.append(addButton('Play',()=>play(song.name)));list.append(li)}"
+    "li.append(addButton('Play',()=>play(song.name)));"
+    "const removeButton=addButton('Delete',()=>deleteSong(song.name));"
+    "removeButton.className='delete-song';removeButton.disabled=playbackIsActive;"
+    "li.append(removeButton);list.append(li)}"
     "if(!d.songs.length){const li=document.createElement('li');li.textContent='No MIDI files found';list.append(li)}"
     "}catch(e){msg.textContent=e.message}}"
     "async function refreshStatus(){try{const r=await fetch('/api/status'),s=await r.json();"
@@ -86,6 +114,8 @@ static const char setup_page[] =
     "d.report.toString(16).padStart(2,'0')+')';drivers.append(li)}"
     "const p=s.playback;document.querySelector('#playback').textContent=p.state+"
     "(p.file?' - '+p.file:'')+(p.error?': '+p.error:'');"
+    "playbackIsActive=p.state==='starting'||p.state==='playing'||p.state==='paused'||p.state==='stopping';"
+    "for(const button of document.querySelectorAll('.delete-song'))button.disabled=playbackIsActive;"
     "volume.disabled=!p.volumeAvailable;"
     "if(p.volumeAvailable&&document.activeElement!==volume){volume.value=p.volumePercent;"
     "document.querySelector('#volume-value').textContent=p.volumePercent+'%';"
@@ -101,6 +131,7 @@ static const char setup_page[] =
     "}catch(e){document.querySelector('#network').textContent='Status unavailable: '+e.message}}"
     "document.querySelector('#scan').onclick=scan;document.querySelector('#save').onclick=save;"
     "document.querySelector('#refresh-songs').onclick=loadSongs;"
+    "document.querySelector('#upload-songs').onclick=uploadSongs;"
     "document.querySelector('#pause').onclick=()=>command('/api/pause');"
     "document.querySelector('#resume').onclick=()=>command('/api/resume');"
     "document.querySelector('#next').onclick=()=>command('/api/next');"
@@ -430,6 +461,316 @@ static esp_err_t songs_get_handler(httpd_req_t *req)
     return err;
 }
 
+static bool is_valid_song_filename(const char *filename)
+{
+    size_t length = strnlen(filename, MIDI_IO_FILENAME_MAX + 1);
+    if (length == 0 || length > MIDI_IO_FILENAME_MAX || filename[0] == '.' ||
+        filename[length - 1] == ' ' || filename[length - 1] == '.') {
+        return false;
+    }
+
+    const char *extension = strrchr(filename, '.');
+    if (extension == NULL ||
+        (strcasecmp(extension, ".mid") != 0 && strcasecmp(extension, ".midi") != 0)) {
+        return false;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        unsigned char character = (unsigned char)filename[i];
+        if (character < 0x20 || character > 0x7e ||
+            strchr("/\\:\"*<>?|", character) != NULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int hex_digit_value(char digit)
+{
+    if (digit >= '0' && digit <= '9') {
+        return digit - '0';
+    }
+    if (digit >= 'a' && digit <= 'f') {
+        return digit - 'a' + 10;
+    }
+    if (digit >= 'A' && digit <= 'F') {
+        return digit - 'A' + 10;
+    }
+    return -1;
+}
+
+static esp_err_t get_song_filename(httpd_req_t *req,
+                                   char filename[MIDI_IO_FILENAME_MAX + 1])
+{
+    size_t query_length = httpd_req_get_url_query_len(req);
+    if (query_length == 0 || query_length > HTTP_MAX_SONG_QUERY) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char query[HTTP_MAX_SONG_QUERY + 1];
+    esp_err_t err = httpd_req_get_url_query_str(req, query, sizeof(query));
+    if (err != ESP_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char encoded_name[HTTP_MAX_SONG_QUERY + 1];
+    err = httpd_query_key_value(query, "name", encoded_name, sizeof(encoded_name));
+    if (err != ESP_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t output_length = 0;
+    for (size_t i = 0; encoded_name[i] != '\0'; i++) {
+        unsigned char character = (unsigned char)encoded_name[i];
+        if (character == '%') {
+            int high = hex_digit_value(encoded_name[i + 1]);
+            int low = encoded_name[i + 1] == '\0'
+                          ? -1
+                          : hex_digit_value(encoded_name[i + 2]);
+            if (high < 0 || low < 0) {
+                return ESP_ERR_INVALID_ARG;
+            }
+            character = (unsigned char)((high << 4) | low);
+            i += 2;
+        } else if (character == '+') {
+            character = ' ';
+        }
+
+        if (character == '\0' || output_length >= MIDI_IO_FILENAME_MAX) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        filename[output_length++] = (char)character;
+    }
+    filename[output_length] = '\0';
+    return is_valid_song_filename(filename) ? ESP_OK : ESP_ERR_INVALID_ARG;
+}
+
+static esp_err_t validate_midi_file(const char *path, size_t file_size)
+{
+    uint8_t header[14];
+    if (file_size < sizeof(header)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        ESP_LOGE(TAG, "Could not reopen temporary MIDI upload: errno %d", errno);
+        return ESP_FAIL;
+    }
+    size_t bytes_read = fread(header, 1, sizeof(header), file);
+    if (bytes_read != sizeof(header)) {
+        bool read_error = ferror(file);
+        fclose(file);
+        if (read_error) {
+            ESP_LOGE(TAG, "Could not read temporary MIDI upload: errno %d", errno);
+            return ESP_FAIL;
+        }
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (memcmp(header, "MThd", 4) != 0) {
+        fclose(file);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint32_t header_length = ((uint32_t)header[4] << 24) |
+                             ((uint32_t)header[5] << 16) |
+                             ((uint32_t)header[6] << 8) | header[7];
+    uint16_t format = ((uint16_t)header[8] << 8) | header[9];
+    uint16_t track_count = ((uint16_t)header[10] << 8) | header[11];
+    bool valid = header_length >= 6 &&
+                 (uint64_t)header_length + 8 <= file_size &&
+                 format <= 2 && track_count > 0 &&
+                 (format != 0 || track_count == 1);
+
+    uint64_t position = (uint64_t)header_length + 8;
+    esp_err_t err = valid ? ESP_OK : ESP_ERR_INVALID_ARG;
+    for (uint16_t track = 0; err == ESP_OK && track < track_count; track++) {
+        uint8_t chunk_header[8];
+        if (position + sizeof(chunk_header) > file_size) {
+            err = ESP_ERR_INVALID_ARG;
+            break;
+        }
+        if (fseek(file, (long)position, SEEK_SET) != 0) {
+            ESP_LOGE(TAG, "Could not seek in temporary MIDI upload: errno %d", errno);
+            err = ESP_FAIL;
+            break;
+        }
+        if (fread(chunk_header, 1, sizeof(chunk_header), file) != sizeof(chunk_header)) {
+            err = ferror(file) ? ESP_FAIL : ESP_ERR_INVALID_ARG;
+            if (err == ESP_FAIL) {
+                ESP_LOGE(TAG, "Could not read MIDI track header: errno %d", errno);
+            }
+            break;
+        }
+        if (memcmp(chunk_header, "MTrk", 4) != 0) {
+            err = ESP_ERR_INVALID_ARG;
+            break;
+        }
+
+        uint32_t chunk_length = ((uint32_t)chunk_header[4] << 24) |
+                                ((uint32_t)chunk_header[5] << 16) |
+                                ((uint32_t)chunk_header[6] << 8) | chunk_header[7];
+        position += sizeof(chunk_header) + (uint64_t)chunk_length;
+        if (position > file_size) {
+            err = ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    if (fclose(file) != 0) {
+        ESP_LOGE(TAG, "Could not close temporary MIDI upload: errno %d", errno);
+        return ESP_FAIL;
+    }
+    return err;
+}
+
+static void discard_temporary_upload(void)
+{
+    if (remove(SONG_UPLOAD_TEMP_PATH) != 0 && errno != ENOENT) {
+        ESP_LOGW(TAG, "Could not remove incomplete upload: errno %d", errno);
+    }
+}
+
+static esp_err_t upload_song_handler(httpd_req_t *req)
+{
+    if (!midi_io_is_mounted()) {
+        return send_json_error(req, "503 Service Unavailable", "SD card is not mounted");
+    }
+
+    char filename[MIDI_IO_FILENAME_MAX + 1];
+    if (get_song_filename(req, filename) != ESP_OK) {
+        return send_json_error(req, "400 Bad Request", "Invalid MIDI filename");
+    }
+    if (req->content_len == 0) {
+        return send_json_error(req, "400 Bad Request", "Upload is empty");
+    }
+    if (req->content_len > HTTP_MAX_SONG_UPLOAD_SIZE) {
+        return send_json_error(req, "413 Content Too Large", "MIDI files must be 1 MiB or smaller");
+    }
+
+    char destination[sizeof(MOUNT_POINT) + MIDI_IO_FILENAME_MAX + 2];
+    int path_length = snprintf(destination, sizeof(destination), "%s/%s",
+                               MOUNT_POINT, filename);
+    if (path_length < 0 || (size_t)path_length >= sizeof(destination)) {
+        return send_json_error(req, "400 Bad Request", "Invalid MIDI filename");
+    }
+
+    struct stat destination_stat;
+    if (stat(destination, &destination_stat) == 0) {
+        return send_json_error(req, "409 Conflict", "A file with that name already exists");
+    }
+    if (errno != ENOENT) {
+        ESP_LOGE(TAG, "Could not check upload destination: errno %d", errno);
+        return send_json_error(req, "500 Internal Server Error", "Could not check SD card file");
+    }
+
+    FILE *file = fopen(SONG_UPLOAD_TEMP_PATH, "wb");
+    if (file == NULL) {
+        ESP_LOGE(TAG, "Could not create temporary upload file: errno %d", errno);
+        return send_json_error(req, "500 Internal Server Error", "Could not write to SD card");
+    }
+
+    uint8_t buffer[1024];
+    size_t received = 0;
+    bool write_failed = false;
+    while (received < req->content_len) {
+        size_t remaining = req->content_len - received;
+        size_t chunk_size = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+        int result = httpd_req_recv(req, (char *)buffer, chunk_size);
+        if (result == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (result <= 0) {
+            if (fclose(file) != 0) {
+                ESP_LOGW(TAG, "Could not close interrupted upload: errno %d", errno);
+            }
+            discard_temporary_upload();
+            return ESP_FAIL;
+        }
+        if (!write_failed &&
+            fwrite(buffer, 1, (size_t)result, file) != (size_t)result) {
+            write_failed = true;
+        }
+        received += (size_t)result;
+    }
+
+    if (fclose(file) != 0) {
+        write_failed = true;
+    }
+    if (write_failed) {
+        ESP_LOGE(TAG, "Could not write uploaded MIDI file: errno %d", errno);
+        discard_temporary_upload();
+        return send_json_error(req, "500 Internal Server Error", "Could not write to SD card");
+    }
+    esp_err_t validation_err = validate_midi_file(SONG_UPLOAD_TEMP_PATH, received);
+    if (validation_err == ESP_ERR_INVALID_ARG) {
+        discard_temporary_upload();
+        return send_json_error(req, "400 Bad Request", "File is not a valid Standard MIDI file");
+    }
+    if (validation_err != ESP_OK) {
+        discard_temporary_upload();
+        return send_json_error(req, "500 Internal Server Error", "Could not validate uploaded MIDI file");
+    }
+    if (rename(SONG_UPLOAD_TEMP_PATH, destination) != 0) {
+        int rename_error = errno;
+        ESP_LOGE(TAG, "Could not move uploaded file into library: errno %d", errno);
+        discard_temporary_upload();
+        if (rename_error == EEXIST) {
+            return send_json_error(req, "409 Conflict", "A file with that name already exists");
+        }
+        return send_json_error(req, "500 Internal Server Error", "Could not add file to library");
+    }
+
+    httpd_resp_set_status(req, "201 Created");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"state\":\"uploaded\"}");
+}
+
+static esp_err_t delete_song_handler(httpd_req_t *req)
+{
+    if (!midi_io_is_mounted()) {
+        return send_json_error(req, "503 Service Unavailable", "SD card is not mounted");
+    }
+
+    char filename[MIDI_IO_FILENAME_MAX + 1];
+    if (get_song_filename(req, filename) != ESP_OK) {
+        return send_json_error(req, "400 Bad Request", "Invalid MIDI filename");
+    }
+
+    playback_status_t playback;
+    playback_controller_get_status(&playback);
+    if (playback.state == PLAYBACK_STATE_STARTING ||
+        playback.state == PLAYBACK_STATE_PLAYING ||
+        playback.state == PLAYBACK_STATE_PAUSED ||
+        playback.state == PLAYBACK_STATE_STOPPING) {
+        return send_json_error(req, "409 Conflict", "Stop playback before deleting a song");
+    }
+
+    char path[sizeof(MOUNT_POINT) + MIDI_IO_FILENAME_MAX + 2];
+    int path_length = snprintf(path, sizeof(path), "%s/%s", MOUNT_POINT, filename);
+    if (path_length < 0 || (size_t)path_length >= sizeof(path)) {
+        return send_json_error(req, "400 Bad Request", "Invalid MIDI filename");
+    }
+
+    struct stat file_stat;
+    if (stat(path, &file_stat) != 0) {
+        if (errno == ENOENT) {
+            return send_json_error(req, "404 Not Found", "MIDI file was not found");
+        }
+        ESP_LOGE(TAG, "Could not inspect MIDI file before deletion: errno %d", errno);
+        return send_json_error(req, "500 Internal Server Error", "Could not access SD card file");
+    }
+    if (!S_ISREG(file_stat.st_mode)) {
+        return send_json_error(req, "400 Bad Request", "Only MIDI files can be deleted");
+    }
+    if (remove(path) != 0) {
+        ESP_LOGE(TAG, "Could not delete MIDI file: errno %d", errno);
+        return send_json_error(req, "500 Internal Server Error", "Could not delete MIDI file");
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"state\":\"deleted\"}");
+}
+
 static esp_err_t send_playback_result(httpd_req_t *req, esp_err_t err)
 {
     if (err == ESP_ERR_INVALID_ARG) {
@@ -588,6 +929,18 @@ static const httpd_uri_t s_songs_uri = {
     .handler = songs_get_handler,
 };
 
+static const httpd_uri_t s_songs_upload_uri = {
+    .uri = "/api/songs",
+    .method = HTTP_PUT,
+    .handler = upload_song_handler,
+};
+
+static const httpd_uri_t s_songs_delete_uri = {
+    .uri = "/api/songs",
+    .method = HTTP_DELETE,
+    .handler = delete_song_handler,
+};
+
 static const httpd_uri_t s_play_uri = {
     .uri = "/api/play",
     .method = HTTP_POST,
@@ -635,7 +988,7 @@ esp_err_t http_server_start(void)
     config.stack_size = 8192;
     config.server_port = 80;
     config.max_open_sockets = 7;
-    config.max_uri_handlers = 12;
+    config.max_uri_handlers = 14;
     config.recv_wait_timeout = 15;
     config.lru_purge_enable = true;
 
@@ -652,6 +1005,8 @@ esp_err_t http_server_start(void)
         &s_wifi_delete_uri,
         &s_status_uri,
         &s_songs_uri,
+        &s_songs_upload_uri,
+        &s_songs_delete_uri,
         &s_play_uri,
         &s_volume_uri,
         &s_pause_uri,

@@ -65,7 +65,7 @@ Setup takes about two minutes and needs only a phone or laptop with a browser.
 
 The setup hotspot password is per-device and must match the enclosure label. Firmware configuration exposes it as `GLOCK_SETUP_AP_PASSWORD` in menuconfig; configure it locally before first flash and do not commit the configured value in `sdkconfig`.
 
-The current web implementation provides the WPA2 setup hotspot, Wi-Fi scan/save/retry flow, network and hardware status, an SD-card MIDI file list, and basic playback controls. While the hotspot is active, its DNS responder directs A-record lookups to `192.168.4.1`, and unknown HTTP paths redirect to the setup page; portal auto-launch behavior depends on the client OS. After a successful connection, the page keeps the hotspot available for 30 seconds to show the DHCP address. On the home network, mDNS advertises `glock.local` and the HTTP service on port 80. The current project partition configuration does not enable NVS encryption.
+The current web implementation provides the WPA2 setup hotspot, Wi-Fi scan/save/retry flow, network and hardware status, an SD-card MIDI file list with upload and confirmed deletion, basic playback controls, and global volume. While the hotspot is active, its DNS responder directs A-record lookups to `192.168.4.1`, and unknown HTTP paths redirect to the setup page; portal auto-launch behavior depends on the client OS. After a successful connection, the page keeps the hotspot available for 30 seconds to show the DHCP address. On the home network, mDNS advertises `glock.local` and the HTTP service on port 80. The current project partition configuration does not enable NVS encryption.
 
 ## Layered architecture
 
@@ -91,15 +91,15 @@ Player firmware components used as-is: `command_dispatcher`, `library`, `play_qu
 
 ## HTTP API and WebSocket
 
-The page uses plain HTTP for commands and one WebSocket for everything that changes on its own. Every body is JSON except uploads, which are the raw `.mid` bytes. Errors return a 4xx status with `{"error": "<reason>"}`.
+The page uses plain HTTP for commands and one WebSocket for everything that changes on its own. Every body is JSON except uploads, which are the raw MIDI bytes. Errors return a 4xx status with `{"error": "<reason>"}`.
 
 | Method | Path | Body or query | Does |
 | --- | --- | --- | --- |
 | GET | `/` | — | Player page (gzipped HTML, CSS, JS) |
 | GET | `/api/songs` | — | MIDI file list: name and size |
 | GET | `/api/songs/{name}` | — | Song info: 16-channel table with instrument names, note ranges, suggested octave shift, default channel selection |
-| PUT | `/api/songs/{name}` | raw `.mid` bytes | Upload; streamed to SD in 4 KB chunks, scanned, then listed |
-| DELETE | `/api/songs/{name}` | — | Delete a song and its scan cache |
+| PUT | `/api/songs?name={url-encoded filename}` | Raw MIDI bytes | Upload a `.mid` or `.midi` file (up to 1 MiB); validate its MIDI structure and add it to the SD card |
+| DELETE | `/api/songs?name={url-encoded filename}` | — | Delete a song while playback is stopped; the webpage asks for confirmation first |
 | POST | `/api/play` | `{"file": "song.mid"}` | Play the selected MIDI file |
 | POST | `/api/pause`, `/api/resume`, `/api/stop`, `/api/next` | — | Pause/resume playback, stop, or skip to the next alphabetically listed file |
 | POST | `/api/volume` | `{"value": 0..100}` | Set global logical volume; maps linearly to 30–100% PWM |
@@ -134,7 +134,7 @@ One page, built into the firmware and served from flash. It works offline on the
 | Screen | What it shows | Actions |
 | --- | --- | --- |
 | Now playing | Current song and playback state | Play, pause, resume, stop, and skip to the next file |
-| Library | MIDI files found on the SD card | Play a listed file |
+| Library | MIDI files found on the SD card | Upload `.mid`/`.midi` files, play a listed file, or delete it after confirmation |
 | Global volume | 0–100 slider and the resulting PWM percentage | Adjust all driver channels together |
 | Song detail | The 16-channel table: instrument name, track name, note count, range, suggested shift; channel 10 marked as drums | Tick channels, change the octave shift per channel, then play or queue |
 | Queue | Upcoming songs with their channel choice | Reorder, remove, clear, repeat |
@@ -183,8 +183,8 @@ Rules that keep the split real:
 Limits and memory rules:
 
 - **Sockets.** `httpd` allows 7 open connections, and at most 4 of them as WebSockets; a fifth browser gets polling via `/api/status`.
-- **Uploads stream.** httpd passes 4 KB chunks through the upload stream buffer to the storage task on core 1, which writes a temporary file and renames it when the upload completes. A song is never held whole in internal RAM.
-- **Playback buffer** stays in PSRAM, as today. During playback an upload still works; SD writes pause while the player is loading a song.
+- **Uploads stream.** The HTTP handler writes the raw request in 1 KB chunks to a temporary SD-card file, checks MIDI and track headers, then renames it into the library. Uploads are limited to 1 MiB and never hold the whole song in RAM.
+- **Playback buffer** stays in PSRAM, as today. Uploads can run while playback reads a separate song; deletion is refused until playback stops.
 - **Large JSON** (the channel table, the song list) is built straight into the response in chunks, not as one big string.
 
 Flash layout for the ESP32-WROVER-E-N16R8 (16 MB SPI flash, 8 MB PSRAM), with room to update firmware from the web page later:
@@ -207,7 +207,7 @@ The page trusts the home network: anyone on the LAN can play, upload and delete.
 
 - The setup hotspot uses WPA2 with a per-unit password on the label, never an open network.
 - The Wi-Fi password is write-only: no endpoint returns it, and NVS encryption is enabled.
-- Only `.mid` files with a valid `MThd` header are accepted, up to a size cap; names are restricted to letters, digits, `-`, `_` and `.` so no path can escape the songs folder.
+- Only `.mid` and `.midi` files up to 1 MiB with valid MIDI and track chunk headers are accepted. Upload and delete filenames are treated as a single ASCII path component; path separators and FAT-incompatible characters are rejected.
 - Optional PIN: if set in Settings, every `POST`, `PUT` and `DELETE` needs it.
 - No port forwarding: the design assumes the page is reachable only inside the LAN.
 
@@ -228,4 +228,3 @@ The page trusts the home network: anyone on the LAN can play, upload and delete.
 - [ ] Optional PIN on or off by default?
 - [ ] Hostname: `glock` fixed, or user-settable so several instruments can share one LAN?
 - [ ] Should firmware updates from the web page be in this version, or later?
-- [ ] Maximum song file size to accept on upload.
